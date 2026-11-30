@@ -3,3 +3,7 @@
 "location_action_sheet_title" = "Choose app";
 "location_action_sheet_apple_maps" = "Apple Maps";
 "location_action_sheet_google_maps" = "Google Maps";
+
+"Approve" = "Approve";
+"Done" = "Done";
+"Cancel" = "Cancel";

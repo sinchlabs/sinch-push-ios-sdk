@@ -33,7 +33,10 @@ public final class SinchPushSDK: @unchecked Sendable {
                              restoreDeliveryReportSession: { [unowned self] in
                                  await self.restoreDeliveryReportSessionIfMissing()
                              },
-                             reportUploaders: reportUploaders)
+                             reportUploaders: reportUploaders,
+                             otp: otp,
+                             otpCoordinator: otpCoordinator,
+                             restoreOtpSession: { [weak self] in self?.restoreDeliveryReportSessionOnMain() })
         }
         _push = new
         return new
@@ -55,7 +58,7 @@ public final class SinchPushSDK: @unchecked Sendable {
     /// gets it so both SDKs report the same family of version strings.
     public nonisolated(unsafe) private(set) static var version = baseVersion + "-dev"
 
-    private static let baseVersion = "1.1.0"
+    private static let baseVersion = "1.2.0"
 
     /// The dedupe set shared by the socket and the APNs handlers.
     let seenMessageRegistry: SeenMessageRegistry
@@ -77,6 +80,12 @@ public final class SinchPushSDK: @unchecked Sendable {
     var authRepositoryFactory: @Sendable (SinchSDKConfig.AppConfig, StandardMetadata) -> AuthRepository = {
         DefaultAuthRepository(config: $0, metadata: $1)
     }
+    /// Opens the identity's token storage for login, migrating tokens saved by older SDK versions.
+    var identityAuthStorage: (SinchSDKConfig.AppConfig) -> AuthStorage = { config in
+        let storage = KeychainAuthStorage(config: config)
+        _ = AuthStorageMigrator(keychainStorage: storage)
+        return storage
+    }
     /// Builds the push repository the Subscribe and Unsubscribe paths use. Tests inject a fake.
     var pushRepositoryFactory: @Sendable (Region, AuthDataSource, StandardMetadata) -> PushRepository = {
         DefaultPushRepository(region: $0, authDataSource: $1, metadata: $2)
@@ -92,11 +101,26 @@ public final class SinchPushSDK: @unchecked Sendable {
     let relaySettings: RelaySettings
     /// Bumped by each `setIdentity` and `removeIdentity`. A late `setIdentity` completion checks it before starting the relay.
     let identityChangeCounter = OSAllocatedUnfairLock(initialState: 0)
+    /// Serialize submissions from every thread. The main actor owns draining and the unsubscribe barrier.
+    private let identityTransitions = OSAllocatedUnfairLock(initialState: [@MainActor @Sendable () -> Void]())
+    @MainActor private var drainingIdentityTransitions = false
+    @MainActor private var unsubscribing = false
+    @MainActor private var identityRegion: Region?
+    @MainActor private var restoredReportAuth: (source: AuthDataSource, region: Region)?
 
     /// The identity `setIdentity` last ran for, by the Keychain account of its config and its normalised identity.
     /// The delivery reports of another identity are dropped. Config fields that are not part of the account (locale,
     /// relay) are not part of the identity.
     @MainActor private var deliveryReportIdentity: (account: String, identity: SinchSDKIdentity)?
+
+    let otpEvents = OtpEventBroadcaster()
+    @MainActor var otpSession: OtpPushSession?
+    /// Retired only on an owner, endpoint or logout boundary. Rebinding the same owner lets in-flight OTP work finish.
+    let otpSessionCounter = OSAllocatedUnfairLock(initialState: 0)
+    @MainActor private var restoringPreviousIdentity = true
+
+    @MainActor lazy var otp = SinchOtp(broadcaster: otpEvents, coordinator: { [unowned self] in otpCoordinator })
+    @MainActor lazy var otpCoordinator = makeOtpCoordinator()
 
     @MainActor private var _pushSocketManager: PushSocketManager?
     @MainActor var pushSocketManager: PushSocketManager {
@@ -112,6 +136,13 @@ public final class SinchPushSDK: @unchecked Sendable {
         new.onAccessTokenRefreshed = { [unowned self] in
             self.deliveryReporter.flush()
         }
+        new.onOtpHint = { [weak self] message in
+            guard let otp = self?.otpCoordinator, otp.isEnabled else { return }
+            otp.hint(messageId: OtpPushHint.messageId(metadata: message.metadata) ?? message.id,
+                     trigger: .relay,
+                     demo: otp.demoFallback == nil ? nil : OtpPushHint.demoHint(metadata: message.metadata))
+        }
+        new.setOtpIntakeEnabled(otpCoordinator.isEnabled)
         _pushSocketManager = new
         return new
     }
@@ -192,6 +223,7 @@ public final class SinchPushSDK: @unchecked Sendable {
         // A launch in the foreground reaches `setIdentity`; one in the background may not, so it restores the session.
         // A background wake restores a missing session itself, in `handleBackgroundNotification`.
         runOnMain { [self] in
+            _ = otpCoordinator
             if isApplicationInBackground() { restoreDeliveryReportSessionOnMain() }
         }
         // What the Notification Service Extension could not upload is reported by the app.
@@ -210,88 +242,116 @@ public final class SinchPushSDK: @unchecked Sendable {
     ///   - completion: Callback with result of user authorization.
     public func setIdentity(with config: SinchSDKConfig.AppConfig, identity: SinchSDKIdentity,
                             completion: (@Sendable (Result<Void, SinchSDKIdentityError>) -> Void)? = nil) {
-        let identityChange = identityChangeCounter.withLock { value -> Int in
-            value += 1
-            return value
+        enqueueIdentityTransition { [self] in
+            setIdentityOnMain(config: config, identity: identity, completion: completion)
         }
-        stopPushRelayIfIdentityChanges(config: config, identity: identity)
-        self.config = config
-        let keychainStorage = KeychainAuthStorage(config: config)
-        _ = AuthStorageMigrator(keychainStorage: keychainStorage)
-        let mirror = credentialsMirror
-        let identityStillCurrent: @Sendable () -> Bool = { [counter = identityChangeCounter] in
-            counter.withLock { $0 } == identityChange
-        }
-        authDataSource = DefaultAuthDataSource(
-            authRepository: authRepositoryFactory(config, metadata),
-            authStorage: MirroringAuthStorage(base: keychainStorage, mirror: mirror, isCurrent: identityStillCurrent)
-        )
-
-        let capturedCompletion = completion
-        authDataSource?.generateToken(config: config, identity: identity, completion: { result in
-            self.setPushRepositoryIfPossible()
-
-            switch result {
-            case .failure(let error):
-                switch error {
-                case .internalError(tracingID: let tracingID):
-                    capturedCompletion?(.failure(.internalError(tracingID: tracingID)))
-                default:
-                    capturedCompletion?(.failure(.internalError(tracingID: "unknown")))
-                }
-            case .success(let token):
-                self.persistIdentity(config: config, token: token, mirror: mirror, identityChange: identityChange)
-                self.startPushRelay(config: config, auth: token, identityChange: identityChange)
-                self.startDeliveryReports(config: config, identityChange: identityChange)
-
-                capturedCompletion?(.success(()))
-
-            }
-        })
     }
 
     /// Sets the identity with the config passed to ``initialize(config:options:)``.
     public func setIdentity(_ identity: SinchSDKIdentity,
                             completion: (@Sendable (Result<Void, SinchSDKIdentityError>) -> Void)? = nil) {
-        guard let config else {
-            completion?(.failure(.internalError(tracingID: "initialize(config:) was not called")))
-            return
+        enqueueIdentityTransition { [self] in
+            guard let config else {
+                completion?(.failure(.internalError(tracingID: "initialize(config:) was not called")))
+                return
+            }
+            setIdentityOnMain(config: config, identity: identity, completion: completion)
         }
-        setIdentity(with: config, identity: identity, completion: completion)
+    }
+
+    @MainActor
+    private func setIdentityOnMain(config: SinchSDKConfig.AppConfig, identity: SinchSDKIdentity,
+                                   completion: (@Sendable (Result<Void, SinchSDKIdentityError>) -> Void)?) {
+        let identityChange = nextIdentityChange()
+        stopPushRelayIfIdentityChanges(config: config, identity: identity)
+        self.config = config
+        let storage = identityAuthStorage(config)
+        let mirror = credentialsMirror
+        let source = DefaultAuthDataSource(authRepository: authRepositoryFactory(config, metadata),
+                                          authStorage: authStorage(storage, generation: identityChange))
+        authDataSource = source
+        identityRegion = config.region
+
+        source.generateToken(config: config, identity: identity) { result in
+            self.runOnMain { [self] in
+                guard identityChangeCounter.withLock({ $0 }) == identityChange else {
+                    completion?(.failure(.internalError(tracingID: "identity changed")))
+                    return
+                }
+                switch result {
+                case .failure(.internalError(let tracingID)):
+                    completion?(.failure(.internalError(tracingID: tracingID)))
+                case .failure:
+                    completion?(.failure(.internalError(tracingID: "unknown")))
+                case .success(let token):
+                    setPushRepositoryIfPossible()
+                    persistIdentity(config: config, token: token, mirror: mirror, identityChange: identityChange)
+                    startDeliveryReports(config: config, identityChange: identityChange)
+                    startPushRelay(config: config, auth: token, identityChange: identityChange)
+                    completion?(.success(()))
+                }
+            }
+        }
     }
 
     /// Removes identity of the user.
     /// This method is logging out user. It removes token and other user data from the app.
     public func removeIdentity(_ completion: (@Sendable (Result<Void, Error>) -> Void)?) {
+        enqueueIdentityTransition { [self] in removeIdentityOnMain(completion) }
+    }
 
-        // Invalidates in-flight `setIdentity` completions, so none can restart the relay.
-        identityChangeCounter.withLock { $0 += 1 }
+    @MainActor
+    private func removeIdentityOnMain(_ completion: (@Sendable (Result<Void, Error>) -> Void)?) {
+        let currentAuth = authDataSource.map { source in
+            (source: source, region: identityRegion ?? source.currentAuthorization?.region ?? config?.region ?? .EU1)
+        } ?? restoredReportAuth
+        _ = nextIdentityChange()
+        authDataSource = nil
+        identityRegion = nil
+        restoredReportAuth = nil
+        pushNotificationHandler.pushRepository = nil
         stopPushRelay()
-        // On the main actor as `persistIdentity` is, so a late `setIdentity` cannot write what this clears.
-        let mirror = credentialsMirror
-        runOnMain { [self] in
-            storedAppConfigStore.clear()
-            mirror.clear()
-        }
 
-        guard let authDataSource = authDataSource else {
+        guard let currentAuth else {
             completion?(.success(()))
             return
         }
-        let currentAuthDataSource = authDataSource
-        let tempPushNottifications = DefaultPushNotificationHandler(subscribesOnRepositoryChange: false)
-        tempPushNottifications.authDataSource = authDataSource
-        tempPushNottifications.pushRepository = pushRepositoryFactory(config?.region ?? .EU1,
-                                                                      authDataSource, metadata)
-        tempPushNottifications.unsubscribe { result in
-            switch result {
-            case .success:
-                currentAuthDataSource.deleteToken()
-
-                completion?(.success(()))
-            case .failure(let error):
-                completion?(.failure(error))
+        // Unsubscribe uses the retiring token. Hold later logins until it and token deletion finish.
+        unsubscribing = true
+        let handler = DefaultPushNotificationHandler(subscribesOnRepositoryChange: false)
+        handler.authDataSource = currentAuth.source
+        handler.pushRepository = pushRepositoryFactory(currentAuth.region, currentAuth.source, metadata)
+        handler.unsubscribe { result in
+            self.runOnMain { [self] in
+                currentAuth.source.deleteToken()
+                completion?(result)
+                unsubscribing = false
+                drainIdentityTransitions()
             }
+        }
+    }
+
+    private func nextIdentityChange() -> Int {
+        identityChangeCounter.withLock { value in
+            value += 1
+            return value
+        }
+    }
+
+    private func enqueueIdentityTransition(_ transition: @escaping @MainActor @Sendable () -> Void) {
+        identityTransitions.withLock { $0.append(transition) }
+        runOnMain { [self] in drainIdentityTransitions() }
+    }
+
+    @MainActor
+    private func drainIdentityTransitions() {
+        guard !drainingIdentityTransitions else { return }
+        drainingIdentityTransitions = true
+        defer { drainingIdentityTransitions = false }
+        while !unsubscribing {
+            let transition = identityTransitions.withLock { $0.isEmpty ? nil : $0.removeFirst() }
+            guard let transition else { return }
+            transition()
         }
     }
 
@@ -348,27 +408,38 @@ public final class SinchPushSDK: @unchecked Sendable {
         await MainActor.run { restoreDeliveryReportSessionOnMain() }
     }
 
-    /// Whether the identity change counter is still where it is now: false once `setIdentity` or `removeIdentity` ran.
-    private func currentIdentityCheck() -> @Sendable () -> Bool {
+    private func authStorage(_ base: AuthStorage, generation: Int) -> AuthStorage {
         let counter = identityChangeCounter
-        let change = counter.withLock { $0 }
-        return { counter.withLock { $0 } == change }
+        let mirror = credentialsMirror
+        return MirroringAuthStorage(base: base, mirror: mirror,
+                                    isCurrent: { counter.withLock { $0 } == generation },
+                                    persistToken: { token in
+            // A refresh that finishes after logout must not write back to Keychain or the app group.
+            counter.withLock { current in
+                guard current == generation else { return }
+                base.save(token)
+                mirror.update(from: token)
+            }
+        })
     }
 
     @MainActor
     private func restoreDeliveryReportSessionOnMain() {
-        guard deliveryReportIdentity == nil else { return }
-        let mirror = credentialsMirror
-        let baseStorage = deliveryReportAuthStorage
-        let isCurrentIdentity = currentIdentityCheck()
+        drainIdentityTransitions()
+        guard restoringPreviousIdentity, deliveryReportIdentity == nil else { return }
+        let generation = identityChangeCounter.withLock { $0 }
         let restorer = DeliveryReportSessionRestorer(
             configStore: storedAppConfigStore,
-            authStorage: { MirroringAuthStorage(base: baseStorage($0), mirror: mirror, isCurrent: isCurrentIdentity) },
+            authStorage: { [self] in authStorage(deliveryReportAuthStorage($0), generation: generation) },
             pushClient: deliveryReportClientFactory)
-        guard let restored = restorer.restore(into: deliveryReporter) else { return }
+        guard let restored = restorer.restore(into: deliveryReporter, matching: config) else { return }
         // An app that adds `appGroup` in an update has its token only in the Keychain so far.
-        mirror.update(from: restored.token)
+        credentialsMirror.update(from: restored.token)
         deliveryReportIdentity = (KeychainAuthStorage.accountKey(for: restored.config), restored.identity)
+        restoredReportAuth = (restored.authDataSource, restored.config.region)
+        setOtpSession(config: restored.config, auth: restored.authDataSource) { [counter = identityChangeCounter] in
+            counter.withLock { $0 } == generation
+        }
     }
 
     // MARK: - Private
@@ -427,32 +498,48 @@ public final class SinchPushSDK: @unchecked Sendable {
         guard let authDataSource else { return }
         runOnMain { [self] in
             guard identityChangeCounter.withLock({ $0 }) == identityChange else { return }
+            restoredReportAuth = nil
             deliveryReporter.setSession(authDataSource: authDataSource,
                                         client: deliveryReportClientFactory(config.region),
                                         reportBaseURL: config.region.pushReportBaseURL)
             deliveryReporter.flush()
-        }
-    }
-
-    func stopPushRelayIfIdentityChanges(config: SinchSDKConfig.AppConfig, identity: SinchSDKIdentity) {
-        runOnMain { [self] in
-            _pushSocketManager?.identityWillChange(config: config, identity: identity)
-            // The stored token carries the identity as `storageKey(for:)` normalises it.
-            let current = (account: KeychainAuthStorage.accountKey(for: config),
-                           identity: DefaultAuthDataSource.storageKey(for: identity))
-            if let previous = deliveryReportIdentity, previous != current {
-                deliveryReporter.endSession()
+            setOtpSession(config: config, auth: authDataSource) { [counter = identityChangeCounter] in
+                counter.withLock { $0 } == identityChange
             }
-            deliveryReportIdentity = current
         }
     }
 
-    private func stopPushRelay() {
-        runOnMain { [self] in
-            _pushSocketManager?.stop()
+    @MainActor
+    func setRelayOtpIntakeEnabled(_ enabled: Bool) {
+        _pushSocketManager?.setOtpIntakeEnabled(enabled)
+    }
+
+    @MainActor
+    func stopPushRelayIfIdentityChanges(config: SinchSDKConfig.AppConfig, identity: SinchSDKIdentity) {
+        restoringPreviousIdentity = false
+        _pushSocketManager?.identityWillChange(config: config, identity: identity)
+        let current = (account: KeychainAuthStorage.accountKey(for: config),
+                       identity: DefaultAuthDataSource.storageKey(for: identity))
+        let previous = deliveryReportIdentity
+        deliveryReportIdentity = current
+        if let previous, previous != current {
+            restoredReportAuth = nil
             deliveryReporter.endSession()
-            deliveryReportIdentity = nil
+            retireOtpSession()
+        } else if let session = otpSession, session.client.baseURL != DefaultPushAPIClient.baseURL(region: config.region) {
+            retireOtpSession()
         }
+    }
+
+    @MainActor
+    private func stopPushRelay() {
+        restoringPreviousIdentity = false
+        _pushSocketManager?.stop()
+        deliveryReporter.endSession()
+        deliveryReportIdentity = nil
+        storedAppConfigStore.clear()
+        credentialsMirror.clear()
+        retireOtpSession()
     }
 
     /// Runs `work` on the main actor, synchronously when already on the main thread.

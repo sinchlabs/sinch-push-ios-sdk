@@ -17,6 +17,16 @@ protocol PushRepository: Sendable {
                          completion: @escaping @Sendable (Result<Void, Error>) -> Void)
     func unsubscribe(_ currentDeviceToken: String,
                      _ completion: @escaping @Sendable (Result<Void, Error>) -> Void)
+
+    func subscribe(token: String, deviceInfo: DeviceInfo?,
+                   completion: @escaping @Sendable (Result<String?, Error>) -> Void)
+}
+
+extension PushRepository {
+    func subscribe(token: String, deviceInfo: DeviceInfo?,
+                   completion: @escaping @Sendable (Result<String?, Error>) -> Void) {
+        sendDeviceToken(token: token, deviceInfo: deviceInfo) { completion($0.map { nil }) }
+    }
 }
 
 final class DefaultPushRepository: PushRepository, @unchecked Sendable {
@@ -134,10 +144,14 @@ final class DefaultPushRepository: PushRepository, @unchecked Sendable {
     func sendDeviceToken(token: String,
                          deviceInfo: DeviceInfo?,
                          completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        subscribe(token: token, deviceInfo: deviceInfo) { completion($0.map { _ in () }) }
+    }
+
+    func subscribe(token: String, deviceInfo: DeviceInfo?,
+                   completion: @escaping @Sendable (Result<String?, Error>) -> Void) {
         Task {
             do {
-                _ = try await self.sendDeviceToken(token: token, deviceInfo: deviceInfo)
-                completion(.success(()))
+                completion(.success(try await sendDeviceToken(token: token, deviceInfo: deviceInfo)))
             } catch {
                 completion(.failure(error))
             }

@@ -6,6 +6,8 @@ public typealias IsHandled = Bool
 
 @MainActor
 public protocol SinchPush {
+    /// Controls SDK verification screens and answers.
+    var otp: SinchOtp { get }
     
     /// Sends device token to specific identity.
     /// - Parameters:
@@ -106,6 +108,7 @@ public protocol SinchPush {
 
 /// The relay API was added to ``SinchPush`` after its first release. These defaults keep existing conformers compiling.
 public extension SinchPush {
+    var otp: SinchOtp { SinchOtp.shared }
     func handleEventsForBackgroundURLSession(identifier: String, completionHandler: @escaping () -> Void) -> Bool {
         false
     }
@@ -148,6 +151,9 @@ final class DefaultSinchPush: SinchPush {
     /// Gives the reporter the session of the last identity when it has none, as a background launch has before `setIdentity`.
     private let restoreDeliveryReportSession: (@Sendable () async -> Void)?
     private let reportUploaders: ReportUploaders?
+    let otp: SinchOtp
+    private let otpCoordinator: OtpCoordinator?
+    private let restoreOtpSession: (@MainActor () -> Void)?
 
     init(pushNotificationHandler: PushNotificationHandler,
          inAppPresenter: InAppMessagePresenting,
@@ -155,8 +161,13 @@ final class DefaultSinchPush: SinchPush {
          relaySettings: RelaySettings,
          deliveryReporter: DeliveryReporting? = nil,
          restoreDeliveryReportSession: (@Sendable () async -> Void)? = nil,
-         reportUploaders: ReportUploaders? = nil) {
+         reportUploaders: ReportUploaders? = nil,
+         otp: SinchOtp = .shared, otpCoordinator: OtpCoordinator? = nil,
+         restoreOtpSession: (@MainActor () -> Void)? = nil) {
         self.reportUploaders = reportUploaders
+        self.otp = otp
+        self.otpCoordinator = otpCoordinator
+        self.restoreOtpSession = restoreOtpSession
         self.relaySettings = relaySettings
         self.deliveryReporter = deliveryReporter
         self.restoreDeliveryReportSession = restoreDeliveryReportSession
@@ -204,9 +215,14 @@ final class DefaultSinchPush: SinchPush {
 
     /// A notification handed over by the host's `didReceiveRemoteNotification`.
     func handleNotification(_ payload: [AnyHashable : Any]) -> IsHandled {
-        Logger.debug(payload)
+        logPayload(payload)
+        let decision = decider.decide(userInfo: payload, requestIdentifier: nil)
+        if let otp = otpCoordinator, otp.isEnabled, let id = OtpPushHint.messageId(payload) {
+            otp.hint(messageId: id, trigger: .push, demo: otp.demoFallback == nil ? nil : OtpPushHint.demoHint(payload))
+            return true
+        }
 
-        if decider.decide(userInfo: payload, requestIdentifier: nil) == .suppress {
+        if decision == .suppress {
             // The relay socket delivered this message already: the APNs copy shows nothing again.
             Logger.verbose("notification already delivered over the relay socket, not handling it again")
             return true
@@ -242,6 +258,7 @@ final class DefaultSinchPush: SinchPush {
         return handleWillPresent(userInfo: content.userInfo,
                                  requestIdentifier: notification.request.identifier,
                                  hasSound: content.sound != nil,
+                                 isRemote: notification.request.trigger is UNPushNotificationTrigger,
                                  categoryIdentifier: content.categoryIdentifier)
     }
 
@@ -250,18 +267,24 @@ final class DefaultSinchPush: SinchPush {
         return handleResponse(userInfo: request.content.userInfo,
                               requestIdentifier: request.identifier,
                               actionIdentifier: notificationResponse.actionIdentifier,
+                              isRemote: request.trigger is UNPushNotificationTrigger,
                               categoryIdentifier: request.content.categoryIdentifier)
     }
 
     // MARK: - Routing
+
+    private func logPayload(_ payload: [AnyHashable: Any]) {
+        if let visible = OtpPushHint.loggable(payload) { Logger.debug(visible) }
+    }
 
     /// Takes the fields of a `UNNotification`, which tests cannot construct. A socket notification is recognised by
     /// its `source` and its category together, so a remote payload claiming `source: socket` stays an APNs push.
     func handleWillPresent(userInfo: [AnyHashable: Any],
                            requestIdentifier: String,
                            hasSound: Bool,
+                           isRemote: Bool = true,
                            categoryIdentifier: String? = nil) -> UNNotificationPresentationOptions? {
-        Logger.debug(userInfo)
+        logPayload(userInfo)
 
         if PushMessageIdentity.isSocketSourced(userInfo: userInfo, categoryIdentifier: categoryIdentifier) {
             guard let options = pushNotificationhandler.handleWillPresentNotification(userInfo) else {
@@ -270,7 +293,12 @@ final class DefaultSinchPush: SinchPush {
             return hasSound ? options : SocketPresentation.silenced(options)
         }
 
-        if decider.decide(userInfo: userInfo, requestIdentifier: requestIdentifier) == .suppress {
+        let decision = decider.decide(userInfo: userInfo, requestIdentifier: requestIdentifier)
+        if isRemote, let otp = otpCoordinator, otp.isEnabled, let id = OtpPushHint.messageId(userInfo) {
+            otp.hint(messageId: id, trigger: .push, demo: otp.demoFallback == nil ? nil : OtpPushHint.demoHint(userInfo))
+            return []
+        }
+        if decision == .suppress {
             Logger.verbose("notification already delivered over the relay socket, presenting nothing")
             return []
         }
@@ -280,8 +308,9 @@ final class DefaultSinchPush: SinchPush {
     func handleResponse(userInfo: [AnyHashable: Any],
                         requestIdentifier: String,
                         actionIdentifier: String,
+                        isRemote: Bool = true,
                         categoryIdentifier: String? = nil) -> IsHandled {
-        Logger.debug(userInfo)
+        logPayload(userInfo)
 
         if PushMessageIdentity.isSocketSourced(userInfo: userInfo, categoryIdentifier: categoryIdentifier) {
             if actionIdentifier == UNNotificationDismissActionIdentifier {
@@ -293,6 +322,13 @@ final class DefaultSinchPush: SinchPush {
             }
         } else {
             _ = decider.decide(userInfo: userInfo, requestIdentifier: requestIdentifier)
+            if isRemote, let otp = otpCoordinator, otp.isEnabled, let id = OtpPushHint.messageId(userInfo) {
+                if actionIdentifier == UNNotificationDefaultActionIdentifier {
+                    restoreOtpSession?()
+                    otp.tap(messageId: id, demo: otp.demoFallback == nil ? nil : OtpPushHint.demoHint(userInfo))
+                }
+                return true
+            }
         }
         return pushNotificationhandler.handleNotification(payload: userInfo)
     }

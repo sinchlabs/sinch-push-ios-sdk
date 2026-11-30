@@ -102,6 +102,10 @@ final class DefaultPushNotificationHandler: PushNotificationHandler, @unchecked 
         sendTokenIfNeeded()
     }
 
+    func subscriberId(for identityHash: String) -> String? {
+        pushDeviceTokenCoordinator.subscriberId(for: identityHash)
+    }
+
     func unsubscribe(_ completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
         guard let token = pushDeviceTokenCoordinator.getLastToken() else {
             completion(.success(()))
@@ -202,10 +206,11 @@ final class DefaultPushNotificationHandler: PushNotificationHandler, @unchecked 
             Logger.warning("installation id unavailable, subscribing without device info")
         }
         Logger.verbose("sending device token")
-        repository.sendDeviceToken(token: token, deviceInfo: deviceInfo) { [weak self, coordinator = pushDeviceTokenCoordinator] result in
+        repository.subscribe(token: token, deviceInfo: deviceInfo) { [weak self, coordinator = pushDeviceTokenCoordinator] result in
             switch result {
-            case .success:
-                coordinator.recordSubscription(token: token, deviceInfo: deviceInfo, for: identityHash)
+            case .success(let subscriberId):
+                coordinator.recordSubscription(token: token, deviceInfo: deviceInfo, for: identityHash,
+                                               subscriberId: subscriberId)
                 Logger.info("device token updated")
                 // Rechecks on main, so a change made during this Subscribe is sent next.
                 DispatchQueue.main.async { [weak self] in

@@ -38,7 +38,8 @@ let package = Package(
             path: "Tests/SinchPushSDKTests",
             resources: [
                 // Relay wire fixtures.
-                .copy("PushSocket/Fixtures")
+                .copy("PushSocket/Fixtures"),
+                .process("Otp/Fixtures")
             ]
         )
     ],

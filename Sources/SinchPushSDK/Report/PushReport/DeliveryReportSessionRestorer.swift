@@ -35,6 +35,7 @@ struct DeliveryReportSessionRestorer {
         let config: SinchSDKConfig.AppConfig
         let identity: SinchSDKIdentity
         let token: AuthModel
+        let authDataSource: AuthDataSource
     }
 
     var configStore: StoredAppConfigStore
@@ -45,8 +46,12 @@ struct DeliveryReportSessionRestorer {
 
     /// Gives `reporter` the session of the stored config, when the storage still holds its token.
     /// Only the reporter is touched: the chat and the push relay stay off until `setIdentity` runs.
-    func restore(into reporter: DeliveryReporter) -> Restored? {
+    func restore(into reporter: DeliveryReporter, matching configured: SinchSDKConfig.AppConfig? = nil) -> Restored? {
         guard let config = configStore.load() else { return nil }
+        if let configured {
+            guard KeychainAuthStorage.accountKey(for: configured) == KeychainAuthStorage.accountKey(for: config),
+                  configured.region.withoutRelayURL == config.region.withoutRelayURL else { return nil }
+        }
         let storage = authStorage(config)
         guard let token = storage.read(), let authClient = authClient(config.region) else { return nil }
         let authDataSource = DefaultAuthDataSource(
@@ -54,6 +59,6 @@ struct DeliveryReportSessionRestorer {
             authStorage: storage)
         reporter.setSession(authDataSource: authDataSource, client: pushClient(config.region),
                             reportBaseURL: config.region.pushReportBaseURL)
-        return Restored(config: config, identity: token.sinchIdentity, token: token)
+        return Restored(config: config, identity: token.sinchIdentity, token: token, authDataSource: authDataSource)
     }
 }

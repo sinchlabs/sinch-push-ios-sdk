@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import UIKit
+import os
 
 /// Main-actor owner of the process's one foreground relay session.
 ///
@@ -33,6 +34,12 @@ final class PushSocketManager {
     private(set) var client: SocketClient
     /// Called after a refreshed access token was adopted.
     var onAccessTokenRefreshed: (() -> Void)?
+    var onOtpHint: ((SocketMessageEvent) -> Void)?
+    private nonisolated let otpIntakeEnabled = OSAllocatedUnfairLock(initialState: false)
+
+    func setOtpIntakeEnabled(_ enabled: Bool) {
+        otpIntakeEnabled.withLock { $0 = enabled }
+    }
     let registry: SeenMessageRegistry
 
     private let dependencies: Dependencies
@@ -109,6 +116,18 @@ final class PushSocketManager {
                         self.handle(message: message)
                     }
                 }
+            },
+            consumeOtpHint: { [weak self, otpIntakeEnabled] message in
+                guard otpIntakeEnabled.withLock({ $0 }) else { return false }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, generation == self.clientGeneration, self.socketConfiguration != nil else {
+                            return
+                        }
+                        self.onOtpHint?(message)
+                    }
+                }
+                return true
             },
             onLog: nil,
             onAuthRequired: { [weak self] in

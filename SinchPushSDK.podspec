@@ -1,10 +1,10 @@
 Pod::Spec.new do |s|
   s.name             = 'SinchPushSDK'
-  s.version          = '1.1.1'
+  s.version          = '1.2.0'
   s.summary          = 'Sinch push SDK for iOS: APNs, the push relay, delivery reports and in-app message alerts'
   s.description      = <<-DESC
     A standalone push SDK: identity and access token, APNs subscriptions, the
-    foreground push relay, delivery reports and in-app message alerts. Built for
+    foreground push relay, delivery reports, in-app message alerts and OTP verification. Built for
     iOS 16 and Swift 6, with SwiftProtobuf as the only dependency.
     The Notification Service Extension is the separate
     SinchPushSDKNotificationExtension pod.
@@ -23,7 +23,7 @@ Pod::Spec.new do |s|
       'Sources/SinchPushSDK/InApp/Resources/**/*.{xcassets,strings}'
     ]
   }
-  s.frameworks       = 'Foundation', 'UIKit', 'UserNotifications'
+  s.frameworks       = 'Foundation', 'UIKit', 'UserNotifications', 'ImageIO', 'SwiftUI'
   # Required for the `package` symbols the report code shares with the extension and
   # for the `@_spi(SinchChat)` API the prebuilt SinchChatSDK binary calls. The exact
   # version, because the two pods are released together and share those symbols.

@@ -77,19 +77,22 @@ final class MirroringAuthStorage: AuthStorage, @unchecked Sendable {
     private let base: AuthStorage
     private let mirror: ReportCredentialsMirror
     private let isCurrent: @Sendable () -> Bool
+    private let persistToken: @Sendable (AuthModel) -> Void
 
-    init(base: AuthStorage, mirror: ReportCredentialsMirror, isCurrent: @escaping @Sendable () -> Bool = { true }) {
+    init(base: AuthStorage, mirror: ReportCredentialsMirror, isCurrent: @escaping @Sendable () -> Bool = { true },
+         persistToken: (@Sendable (AuthModel) -> Void)? = nil) {
         self.base = base
         self.mirror = mirror
         self.isCurrent = isCurrent
+        self.persistToken = persistToken ?? { token in
+            base.save(token)
+            if isCurrent() { mirror.update(from: token) }
+        }
     }
 
     func read() -> AuthModel? { base.read() }
 
-    func save(_ token: AuthModel) {
-        base.save(token)
-        if isCurrent() { mirror.update(from: token) }
-    }
+    func save(_ token: AuthModel) { persistToken(token) }
 
     func deleteToken() {
         base.deleteToken()

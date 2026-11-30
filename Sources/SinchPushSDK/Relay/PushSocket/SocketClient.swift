@@ -31,6 +31,8 @@ final class SocketClient: @unchecked Sendable {
         var onState: (@Sendable (SocketState) -> Void)?
         /// One delivered pooled message. Not fired for a dedupe hit, which is still acked DELIVERED.
         var onMessage: (@Sendable (SocketMessageEvent) -> Void)?
+        /// Returns true for an OTP hint that should bypass generic notification routing.
+        var consumeOtpHint: (@Sendable (SocketMessageEvent) -> Bool)?
         var onLog: (@Sendable (String) -> Void)?
         /// Fired at most once per start, on `Close(UNAUTHORIZED)`. The host refreshes
         /// the credential and calls ``updateConfiguration(_:)``.

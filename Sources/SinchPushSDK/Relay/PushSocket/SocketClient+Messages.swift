@@ -38,8 +38,12 @@ extension SocketClient {
             status: .delivered)
         flushIfConnected(.all)
 
-        let event = SocketMessageEvent(
+        var sanitizedEvent = SocketMessageEvent(
             pooled: pooled, ackToken: ackToken, receivedAt: scheduler.nowMs())
+        // Never pass through an OTP code included by a legacy sender.
+        sanitizedEvent.metadata.removeValue(forKey: OtpPushHint.codeKey)
+        let event = sanitizedEvent
+        if OtpPushHint.isOtp(metadata: event.metadata), callbacks.consumeOtpHint?(event) == true { return }
         storePending(event)
 
         callbacks.onMessage?(event)

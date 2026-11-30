@@ -1,9 +1,6 @@
 // Trimmed copy of DevApp/proto/sinch/push/sdk/v1beta1/sdk.proto (Sinch push SDK v1beta1).
 //
-// Only Subscribe / Unsubscribe / ReportEvents are kept; the upstream file also
-// declares GetPublicKey / JoinGroups / LeaveGroups / GetGroups, which the spike
-// does not call. Field numbers and types are copied verbatim from upstream, so
-// the wire format is identical.
+// Includes the standalone SDK's push and OTP messages and keeps the previously generated message types.
 //
 // Upstream: DevApp/proto/sinch/push/sdk/v1beta1/sdk.proto
 
@@ -50,6 +47,33 @@ message UnsubscribeRequest {
   optional string device_token = 4;
 }
 
+message GetPublicKeyRequest {
+  // Legacy: config ulID, NOT full name
+  optional string config = 1;
+  optional string token = 2;
+
+  // Renamed versions
+  optional string config_id = 3;
+  optional string device_token = 4;
+}
+
+message GetPublicKeyResponse {
+  string public_key = 1;
+}
+
+message GroupsRequest {
+  string subscriber_id = 1;
+  repeated string group_names = 2;
+}
+
+message GetGroupsRequest {
+  string subscriber_id = 1;
+}
+
+message GetGroupsResponse {
+  repeated string group_names = 1;
+}
+
 message ReportedEvent {
   string message_id = 1;
   string subscriber_id = 2;
@@ -59,4 +83,69 @@ message ReportedEvent {
 
 message ReportEventsRequest {
   repeated ReportedEvent events = 1;
+}
+
+// --- OTP ---
+
+enum OtpMode {
+  OTP_MODE_UNSPECIFIED = 0;
+  OTP_MODE_CODE = 1;     // show the code; buttons Confirm / Cancel
+  OTP_MODE_APPROVE = 2;  // no code; buttons Approve / Cancel
+}
+
+message OtpRequest {
+  string message_id = 1;                  // = tracking_id = sinch.push.message_id; the request id
+  OtpMode mode = 2;
+  optional string code = 3;               // OTP_MODE_CODE only, 4-10 digits. Sent only over this call.
+  int64 expires_at_unix_seconds = 4;
+  string template_hash = 5;              // fingerprint on current servers; ID on legacy lab servers
+  uint32 template_version = 6;            // legacy lab only; current servers omit this
+}
+
+message ListPendingOtpRequestsRequest {
+  // Set = return only this request (push or tap). Empty = every pending request.
+  optional string message_id = 1;
+}
+
+message ListPendingOtpRequestsResponse {
+  repeated OtpRequest requests = 1;       // pending and unexpired only, oldest first
+}
+
+message RespondOtpRequest {
+  string message_id = 1;
+  // Approve mode "APPROVED" | "CANCELLED"; code mode "CONFIRMED" | "CANCELLED".
+  // Anything else -> INVALID_ARGUMENT.
+  string result = 2;
+}
+
+message RespondOtpResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    ACCEPTED = 1;          // this answer is the request's answer (also on a same-value retry)
+    ALREADY_ANSWERED = 2;  // another answer won (e.g. another device)
+    EXPIRED = 3;           // too late; the customer already treats it as expired
+  }
+  Outcome outcome = 1;
+}
+
+message GetOtpTemplateRequest {
+  // Empty = the project's default template. Charset [A-Za-z0-9_.~-], 1..64.
+  optional string template_id = 1;
+}
+
+message OtpButton {
+  string color = 1;   // #RRGGBB or #RRGGBBAA
+  string text = 2;    // 1..40 chars
+  string style = 3;   // "filled" | "outlined" | "text" (string, not enum, so older SDKs can fall back)
+}
+
+message GetOtpTemplateResponse {
+  string template_id = 1;
+  uint32 version = 2;           // >= 1; bump on every content change
+  string background_color = 3;  // #RRGGBB or #RRGGBBAA
+  string title = 4;             // 1..120 chars
+  string subtitle = 5;          // 0..300 chars
+  string image_url = 6;         // empty or https URL, <= 2048 chars
+  OtpButton primary_button = 7;
+  OtpButton cancel_button = 8;
 }

@@ -1,7 +1,7 @@
 # SinchPushSDK
 
 The Sinch push SDK for iOS. It gives an app an identity and an access token, APNs
-subscriptions, the foreground push relay, delivery reports and in-app message alerts.
+subscriptions, the foreground push relay, delivery reports, in-app message alerts and OTP verification.
 It is a standalone package: it does not contain chat, and it does not depend on a chat
 SDK.
 
@@ -17,6 +17,7 @@ The Notification Service Extension is a product of its own,
 - [Notification Service Extension and App Group](#notification-service-extension-and-app-group)
 - [Push relay](#push-relay)
 - [In-app message alerts](#in-app-message-alerts)
+- [OTP verification](#otp-verification)
 - [Coming from `SinchChatSDK.shared.push`](#coming-from-sinchchatsdksharedpush)
 - [Documentation](#documentation)
 
@@ -352,6 +353,61 @@ SinchPushSDK.shared.inAppMessages.delegate = InAppHandler()
 `present(_:)` queues one manually. The SDK renders on the main actor: set the delegate
 and the theme from the main thread.
 
+## OTP verification
+
+Configure the OTP appearance on the main actor during app launch, before
+`initialize` and before forwarding a notification tap. Apply it on every process
+launch. The SDK keeps it in memory and uses a snapshot for each new screen.
+
+```swift
+@MainActor
+func configureVerification() {
+    SinchPushSDK.shared.push.otp.setOtpAppearance(.init(
+        logoUrl: "https://cdn.example.com/wordmark.png",
+        title: "Verify your sign-in",
+        description: "Open the app only if you initiated this sign-in.",
+        imageUrl: "https://cdn.example.com/verification.png",
+        primaryButton: .init(color: "#0B5FFF", style: .filled)
+    ))
+}
+```
+
+Every field is optional. Use `setOtpAppearance(nil)` to reset the next screen.
+The default title is **Verification**, with **Confirm it is you** underneath.
+The primary button defaults to localized **Approve** or **Done** based on the
+request mode. The secondary button defaults to localized **Cancel**. Button styles
+are `.filled`, `.outlined` and `.text`. Labels only change the presentation.
+The SDK sends the result defined by the request mode.
+
+The title, description and button labels are limited to 120, 300 and 40 UTF-16
+units respectively. Empty descriptions hide the subtitle. Blank titles and
+button labels use the defaults. Colors accept `#RRGGBB` or `#RRGGBBAA`. The
+background is opaque, and the SDK chooses contrasting text. Each media URL accepts
+absolute HTTPS with a host and up to 2,048 UTF-16 units. The logo and illustration
+load independently, and OTP actions are ready while they load. An unavailable
+image leaves its slot hidden.
+
+Use the APNs handlers in [Quick start](#quick-start). An OTP notification or
+foreground relay frame is a hint to list the pending requests for the current
+identity. The SDK can restore the saved session on a cold notification tap.
+The app target owns this flow and the OTP screen. A SwiftUI app can attach
+`.sinchOtp()` to its root view to host the screen as a full-screen cover.
+
+To provide your own UI, retain a `SinchOtpDelegate` and assign it to
+`SinchPushSDK.shared.push.otp.delegate` at startup. The SDK delivers the request
+to the delegate and the app responds through `otp.respond(requestId:result:)`.
+Send `OtpResult.approved` for approval requests and `OtpResult.confirmed` for
+code requests. Both modes accept `OtpResult.cancelled`. Observe
+`otp.events` for the server's answer. SDK rendering emits `.shown`.
+`.templateResolved` is reserved for explicit legacy lab fetches. The optional
+`OtpRequest.templateHash` is server metadata and does not affect appearance.
+
+OTP requires a Push endpoint that returns `grpc-status` in response headers or a
+gRPC-Web body trailer. A native gRPC endpoint that exposes status only in HTTP/2
+trailers cannot complete these calls through the iOS `URLSession` transport.
+Confirm this endpoint capability and real list and answer behavior in staging
+before shipping OTP.
+
 ## Coming from `SinchChatSDK.shared.push`
 
 `SinchChatSDK` 2.0.0 depends on SinchPushSDK and re-exports it, so nothing breaks if
@@ -365,10 +421,10 @@ you keep using `SinchChatSDK.shared.push`. To use push without chat:
 | `SinchChatSDK.shared.push.…` | `SinchPushSDK.shared.push.…` |
 | in-app settings on the chat SDK | `SinchPushSDK.shared.inAppMessages` |
 
-The notification handling order is unchanged (dedupe, in-app, addressee) and the
-persisted state (Keychain accounts, `UserDefaults` keys, App Group directory and
-background session identifiers) keeps the `com.sinch.chatsdk` names on purpose, so
-moving from chat to push does not log anybody out or lose queued reports.
+The SDK routes OTP hints to verification after delivery reporting and deduplication.
+Other notifications continue through the in-app and addressee handlers. The
+Keychain accounts, `UserDefaults` keys, App Group directory and background
+session identifiers still use `com.sinch.chatsdk` names for migration.
 
 ## Documentation
 

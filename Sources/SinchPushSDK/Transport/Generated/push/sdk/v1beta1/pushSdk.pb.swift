@@ -8,6 +8,12 @@
 // For information on using the generated types, please see the documentation:
 //   https://github.com/apple/swift-protobuf/
 
+// Trimmed copy of DevApp/proto/sinch/push/sdk/v1beta1/sdk.proto (Sinch push SDK v1beta1).
+//
+// Includes the standalone SDK's push and OTP messages and keeps the previously generated message types.
+//
+// Upstream: DevApp/proto/sinch/push/sdk/v1beta1/sdk.proto
+
 import SwiftProtobuf
 
 // If the compiler emits an error on this type, it is because this file
@@ -18,6 +24,48 @@ import SwiftProtobuf
 fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobuf.ProtobufAPIVersionCheck {
   struct _2: SwiftProtobuf.ProtobufAPIVersion_2 {}
   typealias Version = _2
+}
+
+nonisolated enum Sinch_Push_Sdk_V1beta1_OtpMode: SwiftProtobuf.Enum, Swift.CaseIterable {
+  typealias RawValue = Int
+  case unspecified // = 0
+
+  /// show the code; buttons Confirm / Cancel
+  case code // = 1
+
+  /// no code; buttons Approve / Cancel
+  case approve // = 2
+  case UNRECOGNIZED(Int)
+
+  init() {
+    self = .unspecified
+  }
+
+  init?(rawValue: Int) {
+    switch rawValue {
+    case 0: self = .unspecified
+    case 1: self = .code
+    case 2: self = .approve
+    default: self = .UNRECOGNIZED(rawValue)
+    }
+  }
+
+  var rawValue: Int {
+    switch self {
+    case .unspecified: return 0
+    case .code: return 1
+    case .approve: return 2
+    case .UNRECOGNIZED(let i): return i
+    }
+  }
+
+  // The compiler won't synthesize support with the UNRECOGNIZED case.
+  static let allCases: [Sinch_Push_Sdk_V1beta1_OtpMode] = [
+    .unspecified,
+    .code,
+    .approve,
+  ]
+
 }
 
 nonisolated struct Sinch_Push_Sdk_V1beta1_SubscribeRequest: Sendable {
@@ -352,9 +400,248 @@ nonisolated struct Sinch_Push_Sdk_V1beta1_ReportEventsRequest: Sendable {
   init() {}
 }
 
+nonisolated struct Sinch_Push_Sdk_V1beta1_OtpRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// = tracking_id = sinch.push.message_id; the request id
+  var messageID: String = String()
+
+  var mode: Sinch_Push_Sdk_V1beta1_OtpMode = .unspecified
+
+  /// OTP_MODE_CODE only, 4-10 digits. Sent only over this call.
+  var code: String {
+    get {_code ?? String()}
+    set {_code = newValue}
+  }
+  /// Returns true if `code` has been explicitly set.
+  var hasCode: Bool {self._code != nil}
+  /// Clears the value of `code`. Subsequent reads from it will return its default value.
+  mutating func clearCode() {self._code = nil}
+
+  var expiresAtUnixSeconds: Int64 = 0
+
+  /// fingerprint on current servers; ID on legacy lab servers
+  var templateHash: String = String()
+
+  /// legacy lab only; current servers omit this
+  var templateVersion: UInt32 = 0
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _code: String? = nil
+}
+
+nonisolated struct Sinch_Push_Sdk_V1beta1_ListPendingOtpRequestsRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Set = return only this request (push or tap). Empty = every pending request.
+  var messageID: String {
+    get {_messageID ?? String()}
+    set {_messageID = newValue}
+  }
+  /// Returns true if `messageID` has been explicitly set.
+  var hasMessageID: Bool {self._messageID != nil}
+  /// Clears the value of `messageID`. Subsequent reads from it will return its default value.
+  mutating func clearMessageID() {self._messageID = nil}
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _messageID: String? = nil
+}
+
+nonisolated struct Sinch_Push_Sdk_V1beta1_ListPendingOtpRequestsResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// pending and unexpired only, oldest first
+  var requests: [Sinch_Push_Sdk_V1beta1_OtpRequest] = []
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sinch_Push_Sdk_V1beta1_RespondOtpRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var messageID: String = String()
+
+  /// Approve mode "APPROVED" | "CANCELLED"; code mode "CONFIRMED" | "CANCELLED".
+  /// Anything else -> INVALID_ARGUMENT.
+  var result: String = String()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sinch_Push_Sdk_V1beta1_RespondOtpResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var outcome: Sinch_Push_Sdk_V1beta1_RespondOtpResponse.Outcome = .unspecified
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  nonisolated enum Outcome: SwiftProtobuf.Enum, Swift.CaseIterable {
+    typealias RawValue = Int
+    case unspecified // = 0
+
+    /// this answer is the request's answer (also on a same-value retry)
+    case accepted // = 1
+
+    /// another answer won (e.g. another device)
+    case alreadyAnswered // = 2
+
+    /// too late; the customer already treats it as expired
+    case expired // = 3
+    case UNRECOGNIZED(Int)
+
+    init() {
+      self = .unspecified
+    }
+
+    init?(rawValue: Int) {
+      switch rawValue {
+      case 0: self = .unspecified
+      case 1: self = .accepted
+      case 2: self = .alreadyAnswered
+      case 3: self = .expired
+      default: self = .UNRECOGNIZED(rawValue)
+      }
+    }
+
+    var rawValue: Int {
+      switch self {
+      case .unspecified: return 0
+      case .accepted: return 1
+      case .alreadyAnswered: return 2
+      case .expired: return 3
+      case .UNRECOGNIZED(let i): return i
+      }
+    }
+
+    // The compiler won't synthesize support with the UNRECOGNIZED case.
+    static let allCases: [Sinch_Push_Sdk_V1beta1_RespondOtpResponse.Outcome] = [
+      .unspecified,
+      .accepted,
+      .alreadyAnswered,
+      .expired,
+    ]
+
+  }
+
+  init() {}
+}
+
+nonisolated struct Sinch_Push_Sdk_V1beta1_GetOtpTemplateRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Empty = the project's default template. Charset [A-Za-z0-9_.~-], 1..64.
+  var templateID: String {
+    get {_templateID ?? String()}
+    set {_templateID = newValue}
+  }
+  /// Returns true if `templateID` has been explicitly set.
+  var hasTemplateID: Bool {self._templateID != nil}
+  /// Clears the value of `templateID`. Subsequent reads from it will return its default value.
+  mutating func clearTemplateID() {self._templateID = nil}
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _templateID: String? = nil
+}
+
+nonisolated struct Sinch_Push_Sdk_V1beta1_OtpButton: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// #RRGGBB or #RRGGBBAA
+  var color: String = String()
+
+  /// 1..40 chars
+  var text: String = String()
+
+  /// "filled" | "outlined" | "text" (string, not enum, so older SDKs can fall back)
+  var style: String = String()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sinch_Push_Sdk_V1beta1_GetOtpTemplateResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var templateID: String = String()
+
+  /// >= 1; bump on every content change
+  var version: UInt32 = 0
+
+  /// #RRGGBB or #RRGGBBAA
+  var backgroundColor: String = String()
+
+  /// 1..120 chars
+  var title: String = String()
+
+  /// 0..300 chars
+  var subtitle: String = String()
+
+  /// empty or https URL, <= 2048 chars
+  var imageURL: String = String()
+
+  var primaryButton: Sinch_Push_Sdk_V1beta1_OtpButton {
+    get {_primaryButton ?? Sinch_Push_Sdk_V1beta1_OtpButton()}
+    set {_primaryButton = newValue}
+  }
+  /// Returns true if `primaryButton` has been explicitly set.
+  var hasPrimaryButton: Bool {self._primaryButton != nil}
+  /// Clears the value of `primaryButton`. Subsequent reads from it will return its default value.
+  mutating func clearPrimaryButton() {self._primaryButton = nil}
+
+  var cancelButton: Sinch_Push_Sdk_V1beta1_OtpButton {
+    get {_cancelButton ?? Sinch_Push_Sdk_V1beta1_OtpButton()}
+    set {_cancelButton = newValue}
+  }
+  /// Returns true if `cancelButton` has been explicitly set.
+  var hasCancelButton: Bool {self._cancelButton != nil}
+  /// Clears the value of `cancelButton`. Subsequent reads from it will return its default value.
+  mutating func clearCancelButton() {self._cancelButton = nil}
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _primaryButton: Sinch_Push_Sdk_V1beta1_OtpButton? = nil
+  fileprivate var _cancelButton: Sinch_Push_Sdk_V1beta1_OtpButton? = nil
+}
+
 // MARK: - Code below here is support for the SwiftProtobuf runtime.
 
 fileprivate nonisolated let _protobuf_package = "sinch.push.sdk.v1beta1"
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_OtpMode: SwiftProtobuf._ProtoNameProviding {
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0OTP_MODE_UNSPECIFIED\0\u{1}OTP_MODE_CODE\0\u{1}OTP_MODE_APPROVE\0")
+}
 
 nonisolated extension Sinch_Push_Sdk_V1beta1_SubscribeRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".SubscribeRequest"
@@ -766,6 +1053,341 @@ nonisolated extension Sinch_Push_Sdk_V1beta1_ReportEventsRequest: SwiftProtobuf.
 
   static func ==(lhs: Sinch_Push_Sdk_V1beta1_ReportEventsRequest, rhs: Sinch_Push_Sdk_V1beta1_ReportEventsRequest) -> Bool {
     if lhs.events != rhs.events {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_OtpRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".OtpRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}message_id\0\u{1}mode\0\u{1}code\0\u{3}expires_at_unix_seconds\0\u{3}template_hash\0\u{3}template_version\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.messageID) }()
+      case 2: try { try decoder.decodeSingularEnumField(value: &self.mode) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self._code) }()
+      case 4: try { try decoder.decodeSingularInt64Field(value: &self.expiresAtUnixSeconds) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.templateHash) }()
+      case 6: try { try decoder.decodeSingularUInt32Field(value: &self.templateVersion) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if !self.messageID.isEmpty {
+      try visitor.visitSingularStringField(value: self.messageID, fieldNumber: 1)
+    }
+    if self.mode != .unspecified {
+      try visitor.visitSingularEnumField(value: self.mode, fieldNumber: 2)
+    }
+    try { if let v = self._code {
+      try visitor.visitSingularStringField(value: v, fieldNumber: 3)
+    } }()
+    if self.expiresAtUnixSeconds != 0 {
+      try visitor.visitSingularInt64Field(value: self.expiresAtUnixSeconds, fieldNumber: 4)
+    }
+    if !self.templateHash.isEmpty {
+      try visitor.visitSingularStringField(value: self.templateHash, fieldNumber: 5)
+    }
+    if self.templateVersion != 0 {
+      try visitor.visitSingularUInt32Field(value: self.templateVersion, fieldNumber: 6)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sinch_Push_Sdk_V1beta1_OtpRequest, rhs: Sinch_Push_Sdk_V1beta1_OtpRequest) -> Bool {
+    if lhs.messageID != rhs.messageID {return false}
+    if lhs.mode != rhs.mode {return false}
+    if lhs._code != rhs._code {return false}
+    if lhs.expiresAtUnixSeconds != rhs.expiresAtUnixSeconds {return false}
+    if lhs.templateHash != rhs.templateHash {return false}
+    if lhs.templateVersion != rhs.templateVersion {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_ListPendingOtpRequestsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".ListPendingOtpRequestsRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}message_id\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self._messageID) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._messageID {
+      try visitor.visitSingularStringField(value: v, fieldNumber: 1)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sinch_Push_Sdk_V1beta1_ListPendingOtpRequestsRequest, rhs: Sinch_Push_Sdk_V1beta1_ListPendingOtpRequestsRequest) -> Bool {
+    if lhs._messageID != rhs._messageID {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_ListPendingOtpRequestsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".ListPendingOtpRequestsResponse"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}requests\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.requests) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.requests.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.requests, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sinch_Push_Sdk_V1beta1_ListPendingOtpRequestsResponse, rhs: Sinch_Push_Sdk_V1beta1_ListPendingOtpRequestsResponse) -> Bool {
+    if lhs.requests != rhs.requests {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_RespondOtpRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".RespondOtpRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}message_id\0\u{1}result\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.messageID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.result) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.messageID.isEmpty {
+      try visitor.visitSingularStringField(value: self.messageID, fieldNumber: 1)
+    }
+    if !self.result.isEmpty {
+      try visitor.visitSingularStringField(value: self.result, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sinch_Push_Sdk_V1beta1_RespondOtpRequest, rhs: Sinch_Push_Sdk_V1beta1_RespondOtpRequest) -> Bool {
+    if lhs.messageID != rhs.messageID {return false}
+    if lhs.result != rhs.result {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_RespondOtpResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".RespondOtpResponse"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}outcome\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularEnumField(value: &self.outcome) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.outcome != .unspecified {
+      try visitor.visitSingularEnumField(value: self.outcome, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sinch_Push_Sdk_V1beta1_RespondOtpResponse, rhs: Sinch_Push_Sdk_V1beta1_RespondOtpResponse) -> Bool {
+    if lhs.outcome != rhs.outcome {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_RespondOtpResponse.Outcome: SwiftProtobuf._ProtoNameProviding {
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0OUTCOME_UNSPECIFIED\0\u{1}ACCEPTED\0\u{1}ALREADY_ANSWERED\0\u{1}EXPIRED\0")
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_GetOtpTemplateRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".GetOtpTemplateRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}template_id\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self._templateID) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._templateID {
+      try visitor.visitSingularStringField(value: v, fieldNumber: 1)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sinch_Push_Sdk_V1beta1_GetOtpTemplateRequest, rhs: Sinch_Push_Sdk_V1beta1_GetOtpTemplateRequest) -> Bool {
+    if lhs._templateID != rhs._templateID {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_OtpButton: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".OtpButton"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}color\0\u{1}text\0\u{1}style\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.color) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.text) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.style) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.color.isEmpty {
+      try visitor.visitSingularStringField(value: self.color, fieldNumber: 1)
+    }
+    if !self.text.isEmpty {
+      try visitor.visitSingularStringField(value: self.text, fieldNumber: 2)
+    }
+    if !self.style.isEmpty {
+      try visitor.visitSingularStringField(value: self.style, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sinch_Push_Sdk_V1beta1_OtpButton, rhs: Sinch_Push_Sdk_V1beta1_OtpButton) -> Bool {
+    if lhs.color != rhs.color {return false}
+    if lhs.text != rhs.text {return false}
+    if lhs.style != rhs.style {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_GetOtpTemplateResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".GetOtpTemplateResponse"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}template_id\0\u{1}version\0\u{3}background_color\0\u{1}title\0\u{1}subtitle\0\u{3}image_url\0\u{3}primary_button\0\u{3}cancel_button\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.templateID) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.version) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.backgroundColor) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.title) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.subtitle) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.imageURL) }()
+      case 7: try { try decoder.decodeSingularMessageField(value: &self._primaryButton) }()
+      case 8: try { try decoder.decodeSingularMessageField(value: &self._cancelButton) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if !self.templateID.isEmpty {
+      try visitor.visitSingularStringField(value: self.templateID, fieldNumber: 1)
+    }
+    if self.version != 0 {
+      try visitor.visitSingularUInt32Field(value: self.version, fieldNumber: 2)
+    }
+    if !self.backgroundColor.isEmpty {
+      try visitor.visitSingularStringField(value: self.backgroundColor, fieldNumber: 3)
+    }
+    if !self.title.isEmpty {
+      try visitor.visitSingularStringField(value: self.title, fieldNumber: 4)
+    }
+    if !self.subtitle.isEmpty {
+      try visitor.visitSingularStringField(value: self.subtitle, fieldNumber: 5)
+    }
+    if !self.imageURL.isEmpty {
+      try visitor.visitSingularStringField(value: self.imageURL, fieldNumber: 6)
+    }
+    try { if let v = self._primaryButton {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+    } }()
+    try { if let v = self._cancelButton {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sinch_Push_Sdk_V1beta1_GetOtpTemplateResponse, rhs: Sinch_Push_Sdk_V1beta1_GetOtpTemplateResponse) -> Bool {
+    if lhs.templateID != rhs.templateID {return false}
+    if lhs.version != rhs.version {return false}
+    if lhs.backgroundColor != rhs.backgroundColor {return false}
+    if lhs.title != rhs.title {return false}
+    if lhs.subtitle != rhs.subtitle {return false}
+    if lhs.imageURL != rhs.imageURL {return false}
+    if lhs._primaryButton != rhs._primaryButton {return false}
+    if lhs._cancelButton != rhs._cancelButton {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

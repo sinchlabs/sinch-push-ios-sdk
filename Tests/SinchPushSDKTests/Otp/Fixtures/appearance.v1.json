@@ -1,0 +1,106 @@
+{
+  "defaults": {
+    "title": "Verification",
+    "description": "Confirm it is you",
+    "backgroundColor": "#FFFFFF",
+    "primaryText": "Done",
+    "primaryStyle": "filled",
+    "primaryFill": "#0B5FFF",
+    "cancelText": "Cancel",
+    "cancelStyle": "outlined",
+    "cancelNeedsContrastFallback": false,
+    "logoUrl": null,
+    "imageUrl": null
+  },
+  "cases": [
+    {
+      "name": "empty",
+      "input": {},
+      "expected": {}
+    },
+    {
+      "name": "partial",
+      "input": {
+        "title": "Verify your sign-in",
+        "description": "",
+        "primaryButton": {
+          "text": "Continue"
+        }
+      },
+      "expected": {
+        "title": "Verify your sign-in",
+        "description": null,
+        "primaryText": "Continue"
+      }
+    },
+    {
+      "name": "invalid",
+      "input": {
+        "title": "   ",
+        "backgroundColor": "white",
+        "logoUrl": "http://example.com/logo.png",
+        "imageUrl": "/illustration.png",
+        "primaryButton": {
+          "text": " ",
+          "color": "blue"
+        },
+        "cancelButton": {
+          "color": "#FFF"
+        }
+      },
+      "expected": {}
+    },
+    {
+      "name": "lowContrast",
+      "input": {
+        "backgroundColor": "#FFFFFF",
+        "cancelButton": {
+          "color": "#F9F9F9",
+          "style": "text"
+        }
+      },
+      "expected": {
+        "cancelStyle": "text",
+        "cancelNeedsContrastFallback": true
+      }
+    },
+    {
+      "name": "translucent",
+      "input": {
+        "backgroundColor": "#FFFFFF10",
+        "primaryButton": {
+          "color": "#00000020"
+        },
+        "cancelButton": {
+          "color": "#00000050"
+        }
+      },
+      "expected": {
+        "primaryFill": "#00000020",
+        "cancelNeedsContrastFallback": true
+      }
+    },
+    {
+      "name": "bothMedia",
+      "input": {
+        "logoUrl": "https://assets.example.com/logo.png",
+        "imageUrl": "https://assets.example.com/illustration.png"
+      },
+      "expected": {
+        "logoUrl": "https://assets.example.com/logo.png",
+        "imageUrl": "https://assets.example.com/illustration.png"
+      }
+    },
+    {
+      "name": "paddedUrl",
+      "input": {
+        "logoUrl": " https://assets.example.com/logo.png ",
+        "imageUrl": "https://assets.example.com/illustration.png"
+      },
+      "expected": {
+        "logoUrl": null,
+        "imageUrl": "https://assets.example.com/illustration.png"
+      }
+    }
+  ]
+}

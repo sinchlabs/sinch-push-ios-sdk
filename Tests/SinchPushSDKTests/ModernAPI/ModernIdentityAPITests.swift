@@ -123,7 +123,7 @@ private enum TestError: Error, Equatable {
 }
 
 /// The token repository `setIdentity` would build over the chat host, with the result under test.
-private final class StubAuthRepository: AuthRepository, @unchecked Sendable {
+final class StubAuthRepository: AuthRepository, @unchecked Sendable {
 
     let configID: String
     var result: Result<AuthModel, AuthRepositoryError>

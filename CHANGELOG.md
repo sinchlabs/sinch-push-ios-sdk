@@ -3,6 +3,18 @@
 Changes that affect host developers. Pushed to the public repository
 ([sinch-push-ios-sdk](https://github.com/sinchlabs/sinch-push-ios-sdk)) at release time.
 
+## 1.2.0
+
+- Adds OTP verification in the app target through APNs and the foreground relay.
+- Supports host-provided appearance at `SinchPushSDK.shared.push.otp`, with separate
+  HTTPS logo and illustration slots and optional app-owned UI.
+- The verification screen emits `.shown`. The legacy template cache and explicit
+  lab fetch remain available for development.
+- Live OTP requires the server rollout and a Push endpoint that exposes gRPC
+  status to the SDK. The SDK leaves OTP idle while the endpoint returns `UNIMPLEMENTED`.
+- Updates both CocoaPods versions to 1.2.0. The Notification Service Extension
+  remains dedicated to delivery reporting.
+
 ## 1.1.1
 
 Packaging only: the code is identical to 1.1.0. For Swift Package Manager this release

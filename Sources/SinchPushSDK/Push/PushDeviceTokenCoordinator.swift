@@ -13,6 +13,8 @@ final class PushDeviceTokenCoordinator: @unchecked Sendable {
     private static let sentFingerprintDictionaryKey = "sinch_sent_subscription_fingerprint_dictionary"
 
     private let userDefaults: UserDefaults
+    /// In-memory subscription ownership for the opt-in OTP demo. Keyed just like the subscription records.
+    private var subscriberIds: [String: (token: String, id: String)] = [:]
 
     private let authDataSourceStorage = OSAllocatedUnfairLock<AuthDataSource?>(initialState: nil)
     var authDataSource: AuthDataSource? {
@@ -82,16 +84,26 @@ final class PushDeviceTokenCoordinator: @unchecked Sendable {
     }
 
     /// Records a successful Subscribe. Pass the values that were sent, and the identity captured when the request was made.
-    func recordSubscription(token: String, deviceInfo: DeviceInfo?, for identityHash: String) {
+    func recordSubscription(token: String, deviceInfo: DeviceInfo?, for identityHash: String,
+                            subscriberId: String? = nil) {
         Self.lock.withLock {
             sentTokenDictionary[identityHash] = token
             sentFingerprintDictionary[identityHash] = Self.fingerprint(token: token, deviceInfo: deviceInfo)
+            subscriberIds[identityHash] = subscriberId.map { (token, $0) }
+        }
+    }
+
+    func subscriberId(for identityHash: String) -> String? {
+        Self.lock.withLock {
+            guard let subscriber = subscriberIds[identityHash], subscriber.token == tokenToSend else { return nil }
+            return subscriber.id
         }
     }
 
     /// Forgets the subscription for an identity after unsubscribe. The device token is kept.
     func clearSentRecord(for identityHash: String) {
         Self.lock.withLock {
+            subscriberIds[identityHash] = nil
             sentTokenDictionary[identityHash] = nil
             sentFingerprintDictionary[identityHash] = nil
         }

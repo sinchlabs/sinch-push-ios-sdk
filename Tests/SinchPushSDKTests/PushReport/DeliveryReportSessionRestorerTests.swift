@@ -1,5 +1,6 @@
 import SinchPushSDKNotificationExtension
 import XCTest
+import UserNotifications
 
 @testable import SinchPushSDK
 
@@ -132,9 +133,7 @@ final class DeliveryReportSessionRestorerTests: XCTestCase {
     }
 }
 
-/// The restored session through a `SinchPushSDK` of its own: what a `setIdentity` does to the queued deliveries of it.
-/// `SinchPushSDK.shared` is never touched, and `setIdentity` itself is not run: it would point the SDK at a host and
-/// start network calls. Its identity check is the `stopPushRelayIfIdentityChanges` the tests call.
+/// The restored session in an isolated SDK, including what happens to queued work across identity changes.
 @MainActor
 final class RestoredDeliveryReportIdentityTests: XCTestCase {
 
@@ -216,6 +215,156 @@ final class RestoredDeliveryReportIdentityTests: XCTestCase {
     }
 
     private var mirroredCredentials: SharedReportCredentials? { SharedReportCredentialsStore(container: container).read() }
+
+    func testAColdOtpTapCannotRestoreADifferentConfiguredAccount() async throws {
+        let relay = RelayTestHarness()
+        sdk.pushSocketManagerFactory = { relay.manager }
+        let stored = makeAppConfig(region: regionWithoutARelayHost())
+        seedOtpSession(for: stored)
+        let accountB = SinchSDKConfig.AppConfig(clientID: "another-client", projectID: stored.projectID,
+                                                 configID: stored.configID, region: stored.region)
+        sdk.isApplicationInBackground = { false }
+        sdk.initialize(config: accountB, options: .init(environment: .off))
+        let push = try XCTUnwrap(sdk.push as? DefaultSinchPush)
+
+        let payload = ["owner": "sinch", "sinch.push.kind": "otp", "sinch.push.message_id": "m-a",
+                       "sinch.push.subscriber_id": "subscriber-a"]
+        XCTAssertTrue(push.handleResponse(userInfo: payload, requestIdentifier: "cold-apns",
+                                          actionIdentifier: UNNotificationDefaultActionIdentifier))
+        let coordinator = sdk.otpCoordinator
+        await waitUntil { coordinator.waitingHints == [OtpWaitingHint(messageId: "m-a", trigger: .tap, demo: nil)] }
+        XCTAssertNil(sdk.otpSession, "the tap must not bind the stored account")
+        XCTAssertNil(sdk.otpCoordinator.lastOwner)
+        XCTAssertNil(mirroredCredentials)
+    }
+
+    func testChangingOnlyThePushEndpointRetiresOtpBeforeLoginCompletes() throws {
+        let before = makeAppConfig(region: .custom(host: "chat.example.test", pushAPIHost: "old-push.example.test",
+                                                   port: nil, isSecure: true))
+        let after = makeAppConfig(region: .custom(host: "chat.example.test", pushAPIHost: "new-push.example.test",
+                                                  port: nil, isSecure: true))
+        let token = seedOtpSession(for: before)
+        sdk.otpCoordinator.isEnabled = false
+        sdk.restoreDeliveryReportSession()
+        let oldSession = try XCTUnwrap(sdk.otpSession)
+        XCTAssertEqual(KeychainAuthStorage.accountKey(for: before), KeychainAuthStorage.accountKey(for: after))
+
+        sdk.stopPushRelayIfIdentityChanges(config: after, identity: token.sinchIdentity)
+
+        XCTAssertNil(sdk.otpSession)
+        XCTAssertFalse(oldSession.isCurrent())
+    }
+
+    func testLogoutUnsubscribesTheColdRestoredSourceInItsRegionAndDeletesItsToken() async throws {
+        let stored = makeAppConfig(region: .US1)
+        let token = seedOtpSession(for: stored)
+        sdk.otpCoordinator.isEnabled = false
+        sdk.restoreDeliveryReportSession()
+        let source = try XCTUnwrap(sdk.otpSession?.authDataSource)
+        let repository = RecordingSubscribeRepository()
+        let seen = SharedBox<(Region, String?)?>(nil)
+        sdk.pushRepositoryFactory = { region, source, _ in
+            seen.value = (region, source.currentAuthorization?.accessToken)
+            return repository
+        }
+        let defaults = UserDefaults.standard
+        let key = "sinch_device_token"
+        let previous = defaults.object(forKey: key)
+        defaults.set("cold-device-token", forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+
+        try await sdk.removeIdentity()
+
+        XCTAssertEqual(seen.value?.0, .US1)
+        XCTAssertEqual(seen.value?.1, token.accessToken)
+        XCTAssertEqual(repository.unsubscribed, ["cold-device-token"])
+        XCTAssertNil(source.currentAuthorization)
+        XCTAssertNil(storage.read())
+        XCTAssertNil(configStore.load())
+        XCTAssertNil(sdk.otpSession)
+    }
+
+    func testOffMainLogoutRetiresOtpAndRelayBeforeAnImmediateSameOwnerLogin() async throws {
+        let stored = SinchSDKConfig.AppConfig(clientID: "test-\(UUID().uuidString)", projectID: "project",
+                                              configID: "config", region: relayRegion())
+        let token = seedOtpSession(for: stored)
+        let storage = try XCTUnwrap(storage)
+        sdk.identityAuthStorage = { _ in storage }
+        let relay = RelayTestHarness(owner: try XCTUnwrap(token.otpOwnerKey))
+        sdk.pushSocketManagerFactory = { relay.manager }
+        sdk.otpCoordinator.isEnabled = false
+        sdk.restoreDeliveryReportSession()
+        let oldSession = try XCTUnwrap(sdk.otpSession)
+        sdk.pushSocketManager.start(config: stored, auth: token, authDataSource: oldSession.authDataSource)
+        let coordinator = sdk.otpCoordinator
+        let job = OtpCoordinator.Job(messageId: "queued-answer", result: OtpResult.approved,
+                                     expiresAt: Date().addingTimeInterval(30), epoch: coordinator.epoch)
+        let timer = FakeOtpTimer.Token(seconds: 2) {}
+        job.timer = timer
+        coordinator.jobs.append(job)
+
+        let unsubscribe = HeldLogoutRepository()
+        sdk.pushRepositoryFactory = { _, _, _ in unsubscribe }
+        let replacement = AuthModel(accessToken: makeJWT(["uuid": "u", "appId": "a", "jti": "replacement"]),
+                                    sinchIdentity: token.sinchIdentity, clientID: stored.clientID,
+                                    projectID: stored.projectID, configID: stored.configID, region: stored.region)
+        let authRepository = StubAuthRepository(config: stored, result: .success(replacement))
+        let loginStarted = SharedBox(false)
+        sdk.authRepositoryFactory = { _, _ in
+            XCTAssertNil(storage.read(), "the retiring token is deleted before login starts")
+            loginStarted.value = true
+            return authRepository
+        }
+        let defaults = UserDefaults.standard
+        let key = "sinch_device_token"
+        let previous = defaults.object(forKey: key)
+        defaults.set("same-owner-device-token", forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+
+        let logoutEnqueued = DispatchSemaphore(value: 0)
+        let sdk = try XCTUnwrap(sdk)
+        DispatchQueue.global().async {
+            sdk.removeIdentity(nil)
+            logoutEnqueued.signal()
+        }
+        XCTAssertEqual(logoutEnqueued.wait(timeout: .now() + 2), .success)
+
+        let loggedIn = expectation(description: "the replacement login succeeds")
+        sdk.setIdentity(with: stored, identity: token.sinchIdentity) { result in
+            if case .failure(let error) = result { XCTFail("login failed: \(error)") }
+            loggedIn.fulfill()
+        }
+
+        XCTAssertFalse(loginStarted.value, "login waits for the retiring unsubscribe")
+        XCTAssertEqual(storage.read()?.accessToken, token.accessToken, "unsubscribe still has its token")
+        XCTAssertNil(sdk.otpSession)
+        XCTAssertFalse(oldSession.isCurrent())
+        XCTAssertTrue(timer.cancelled)
+        XCTAssertTrue(coordinator.jobs.isEmpty)
+        XCTAssertEqual(relay.manager.state.disabledReason, "identity removed")
+        let finish = try XCTUnwrap(unsubscribe.completion.value)
+        finish(.success(()))
+        await fulfillment(of: [loggedIn], timeout: 5)
+
+        XCTAssertTrue(loginStarted.value)
+        XCTAssertEqual(storage.read()?.accessToken, replacement.accessToken)
+        let newSession = try XCTUnwrap(sdk.otpSession)
+        XCTAssertEqual(newSession.ownerKey, oldSession.ownerKey)
+        XCTAssertEqual(try newSession.authDataSource.currentAccessToken(), replacement.accessToken)
+        XCTAssertTrue(newSession.isCurrent())
+        XCTAssertFalse(oldSession.isCurrent())
+    }
+
+    @discardableResult
+    private func seedOtpSession(for config: SinchSDKConfig.AppConfig) -> AuthModel {
+        let token = AuthModel(accessToken: makeJWT(["uuid": "u", "appId": "a"]),
+                              sinchIdentity: .selfSigned(userId: "u", secret: "h"),
+                              clientID: config.clientID, projectID: config.projectID,
+                              configID: config.configID, region: config.region)
+        configStore.save(config)
+        storage.save(token)
+        return token
+    }
 
     func testInitializeDoesNotRestoreTheSessionOfAForegroundLaunch() async {
         storeSignedIn()
@@ -361,6 +510,22 @@ final class RestoredDeliveryReportIdentityTests: XCTestCase {
 
         XCTAssertEqual(rig.sender.batches.count, 1)
         XCTAssertEqual(rig.outbox.count, 0)
+    }
+}
+
+private final class HeldLogoutRepository: PushRepository {
+    let completion = SharedBox<(@Sendable (Result<Void, Error>) -> Void)?>(nil)
+
+    func sendDeviceToken(token: String, deviceInfo: DeviceInfo?) async throws -> String? { nil }
+    func unsubscribe(_ currentDeviceToken: String) async throws {}
+
+    func sendDeviceToken(token: String, deviceInfo: DeviceInfo?,
+                         completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        completion(.success(()))
+    }
+
+    func unsubscribe(_ token: String, _ completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        self.completion.value = completion
     }
 }
 

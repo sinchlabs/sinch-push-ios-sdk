@@ -1,0 +1,10 @@
+{
+  "templateId": "default",
+  "version": 1,
+  "backgroundColor": "#FFFFFF",
+  "title": "Verification",
+  "subtitle": "Confirm it is you",
+  "imageUrl": "",
+  "primaryButton": { "color": "#0B5FFF", "text": "Confirm", "style": "filled" },
+  "cancelButton": { "color": "#6B7280", "text": "Cancel", "style": "outlined" }
+}
