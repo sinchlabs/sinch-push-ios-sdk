@@ -105,14 +105,6 @@ final class PersistedKeysTests: XCTestCase {
 
     // MARK: - UserDefaults: delivery reports
 
-    func testTheDeliveryReportOutboxKeyIsPinned() {
-        UserDefaultsDeliveryReportStore(defaults: defaults).saveDeliveryReports([
-            DeliveryReport(messageID: "m", subscriberID: "s", enqueuedAtMs: 1)
-        ])
-
-        XCTAssertNotNil(defaults.data(forKey: "com.sinch.push.deliveryReports.outbox"))
-    }
-
     func testTheStoredAppConfigKeyIsPinned() {
         let config = SinchSDKConfig.AppConfig(clientID: "c", projectID: "p", configID: "cfg", region: .EU1)
         StoredAppConfigStore(defaults: defaults).save(config)

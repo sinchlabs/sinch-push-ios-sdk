@@ -5,7 +5,8 @@ extension PushSocketManager.Dependencies {
     /// Nothing is resumed from persisted configuration, since the manager always passes it in.
     static func live(registry: SeenMessageRegistry, store: SocketStateStore,
                      relaySwitch: RelaySwitchStore,
-                     scheduler: Scheduler) -> PushSocketManager.Dependencies {
+                     scheduler: Scheduler,
+                     e2ee: E2eeRuntime? = nil) -> PushSocketManager.Dependencies {
         let logger = PrintSocketLogger(sink: { line, level in Self.sdkLog(line, level: level) })
         clearPersistedRelaySession(store: store, logger: logger)
         return PushSocketManager.Dependencies(
@@ -22,7 +23,8 @@ extension PushSocketManager.Dependencies {
             registry: registry,
             makeLifecycle: { UIApplicationSocketLifecycle(client: $0) },
             isApplicationInBackground: { !isForeground(UIApplication.shared.applicationState) },
-            installationId: { try? KeychainInstallationIdStore.shared.installationId() })
+            installationId: { try? KeychainInstallationIdStore.shared.installationId() },
+            e2ee: e2ee)
     }
 
     /// The `Logger` level for a socket diagnostic; warnings and errors survive production filtering.

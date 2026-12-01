@@ -257,7 +257,8 @@ final class NoopNotificationPresenter: NotificationPresenting {
     }
 
     func post(
-        _ message: SocketMessageEvent, alerting: Bool, completion: @escaping @Sendable (Bool) -> Void
+        _ message: SocketMessageEvent, alerting: Bool, scope: SocketPresentationScope,
+        completion: @escaping @Sendable (Bool) -> Void
     ) {
         completion(false)
     }
@@ -265,7 +266,7 @@ final class NoopNotificationPresenter: NotificationPresenting {
 
 /// Finds nothing delivered. The core default; the socket then always posts.
 final class NoDeliveredNotifications: DeliveredNotificationLookup {
-    func isDelivered(identifier: String, completion: @escaping @Sendable (Bool) -> Void) {
-        completion(false)
+    func deliveredNotification(forMessageId messageId: String, completion: @escaping @Sendable (DeliveredNotificationMatch?) -> Void) {
+        completion(nil)
     }
 }

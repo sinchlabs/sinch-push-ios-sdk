@@ -8,7 +8,7 @@ import os
 /// through `scheduler.perform` / `scheduler.schedule` first. The exceptions are
 /// ``currentState``, ``currentPendingMessages``, ``setCallbacks(_:)`` and
 /// ``setHandlerRegistered(_:)``, which a host calls from its own thread and which
-/// are guarded by `shared`.
+/// are guarded by `shared`. Dismissals invalidate fallback replacements synchronously using a separate lock.
 ///
 /// `seenRegistry` has no default: socket and APNs dedupe only agree if both use the
 /// same process-wide registry.
@@ -49,6 +49,7 @@ final class SocketClient: @unchecked Sendable {
     let deliveredNotifications: DeliveredNotificationLookup
     let logger: SocketLogger
     let seen: SeenMessageRegistry
+    let e2ee: E2eeRuntime?
 
     /// State a host reads from its own thread. Scheduler-confined code uses the
     /// computed accessors below.
@@ -58,6 +59,39 @@ final class SocketClient: @unchecked Sendable {
         var pendingMessages: [SocketMessageEvent] = []
     }
     let shared: OSAllocatedUnfairLock<Shared>
+
+    private let pendingReplacements = OSAllocatedUnfairLock(initialState: [String: UUID]())
+
+    /// An in-flight hint owns this ticket through the last notification lookup.
+    final class FallbackReplacement: Sendable {
+        private let pending: OSAllocatedUnfairLock<[String: UUID]>
+        private let messageId: String
+        private let ticket = UUID()
+
+        init(messageId: String, pending: OSAllocatedUnfairLock<[String: UUID]>) {
+            self.messageId = messageId
+            self.pending = pending
+            pending.withLock { $0[messageId] = ticket }
+        }
+
+        var isCurrent: Bool {
+            pending.withLock { $0[messageId] == ticket }
+        }
+
+        deinit {
+            pending.withLock {
+                if $0[messageId] == ticket { $0.removeValue(forKey: messageId) }
+            }
+        }
+    }
+
+    func trackFallbackReplacement(messageId: String) -> FallbackReplacement {
+        FallbackReplacement(messageId: messageId, pending: pendingReplacements)
+    }
+
+    func invalidateNotificationReplacement(messageId: String) {
+        pendingReplacements.withLock { _ = $0.removeValue(forKey: messageId) }
+    }
 
     var callbacks: Callbacks {
         get { shared.withLock { $0.callbacks } }
@@ -125,6 +159,7 @@ final class SocketClient: @unchecked Sendable {
         deviceInfo: DeviceInfoProviding = StaticDeviceInfoProvider(),
         deliveredNotifications: DeliveredNotificationLookup = NoDeliveredNotifications(),
         seenRegistry: SeenMessageRegistry,
+        e2ee: E2eeRuntime? = nil,
         callbacks: Callbacks = Callbacks()
     ) {
         self.transportFactory = transportFactory
@@ -137,6 +172,7 @@ final class SocketClient: @unchecked Sendable {
         self.deliveredNotifications = deliveredNotifications
         self.logger = logger
         self.seen = seenRegistry
+        self.e2ee = e2ee
         self.shared = OSAllocatedUnfairLock(initialState: Shared(callbacks: callbacks))
         self.tracker = ReportTracker(
             store: store, logger: logger, random: random, now: { scheduler.nowMs() })
@@ -224,6 +260,9 @@ final class SocketClient: @unchecked Sendable {
     /// Report a delivery status for a known message. Queued while disconnected, so a
     /// dismissal with the socket closed still reaches the relay.
     func report(messageId: String, status: SocketDeliveryStatus) {
+        if status == .dismissed {
+            invalidateNotificationReplacement(messageId: messageId)
+        }
         scheduler.perform { [weak self] in
             guard let self, !self.retired else { return }
             self.tracker.queue(
@@ -237,9 +276,11 @@ final class SocketClient: @unchecked Sendable {
     /// The published state.
     var currentState: SocketState { state }
 
-    /// Messages the host has not consumed yet, newest first.
+    /// Messages the host has not consumed yet, newest first. Reads open sealed entries without reporting or marking them.
     var currentPendingMessages: [SocketMessageEvent] {
-        pendingMessages.sorted { $0.receivedAt > $1.receivedAt }
+        let sorted = pendingMessages.sorted { $0.receivedAt > $1.receivedAt }
+        let messages = if let e2ee, e2ee.canOpen { e2ee.reading(sorted) } else { sorted }
+        return messages.map(\.forHost)
     }
 
     /// Forget the previous identity's outbox and `last_seen` cursor, in memory and in the store.
@@ -266,6 +307,7 @@ final class SocketClient: @unchecked Sendable {
             guard let self, !self.retired else { return }
             self.pendingMessages.removeAll()
             self.store.savePendingMessages([])
+            self.e2ee?.fetched.retain(only: [])
         }
     }
 

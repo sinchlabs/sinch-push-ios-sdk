@@ -150,6 +150,10 @@ nonisolated enum Sinch_Push_Events_V1beta1_PushEventType: SwiftProtobuf.Enum, Sw
   case relayAckTimeout // = 500
   case relayNotConnected // = 501
   case fallbackSent // = 502
+
+  /// E2EE: 700-799
+  case e2EeDecryptFailed // = 700
+  case e2EeSkippedNoKey // = 701
   case UNRECOGNIZED(Int)
 
   init() {
@@ -180,6 +184,8 @@ nonisolated enum Sinch_Push_Events_V1beta1_PushEventType: SwiftProtobuf.Enum, Sw
     case 500: self = .relayAckTimeout
     case 501: self = .relayNotConnected
     case 502: self = .fallbackSent
+    case 700: self = .e2EeDecryptFailed
+    case 701: self = .e2EeSkippedNoKey
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -208,6 +214,8 @@ nonisolated enum Sinch_Push_Events_V1beta1_PushEventType: SwiftProtobuf.Enum, Sw
     case .relayAckTimeout: return 500
     case .relayNotConnected: return 501
     case .fallbackSent: return 502
+    case .e2EeDecryptFailed: return 700
+    case .e2EeSkippedNoKey: return 701
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -236,6 +244,8 @@ nonisolated enum Sinch_Push_Events_V1beta1_PushEventType: SwiftProtobuf.Enum, Sw
     .relayAckTimeout,
     .relayNotConnected,
     .fallbackSent,
+    .e2EeDecryptFailed,
+    .e2EeSkippedNoKey,
   ]
 
 }
@@ -793,7 +803,7 @@ nonisolated extension Sinch_Push_Events_V1beta1_PushPlatform: SwiftProtobuf._Pro
 }
 
 nonisolated extension Sinch_Push_Events_V1beta1_PushEventType: SwiftProtobuf._ProtoNameProviding {
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0UNSPECIFIED\0\u{2}d\u{1}DISPATCHED\0\u{2}d\u{1}INTERNAL_ERROR\0\u{1}MISSING_REGISTRATIONS\0\u{1}UNAUTHORIZED_REGISTRATION\0\u{1}MESSAGE_RECEIVED_INTERNAL_ERROR\0\u{1}MISMATCH_SENDER_ID\0\u{1}QUOTA_EXCEEDED\0\u{1}INVALID_REGISTRATION\0\u{1}INVALID_PACKAGE_NAME\0\u{1}INVALID_APNS_CREDENTIAL\0\u{1}INVALID_PARAMETERS\0\u{1}PAYLOAD_TOO_LARGE\0\u{1}AUTHENTICATION_ERROR\0\u{1}INVALID_TTL\0\u{2}X\u{1}DELIVERED\0\u{1}RELAY_DISPLAYED\0\u{1}RELAY_DISMISSED\0\u{2}b\u{1}DELIVERY_FAILED\0\u{2}d\u{1}RELAY_ACK_TIMEOUT\0\u{1}RELAY_NOT_CONNECTED\0\u{1}FALLBACK_SENT\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0UNSPECIFIED\0\u{2}d\u{1}DISPATCHED\0\u{2}d\u{1}INTERNAL_ERROR\0\u{1}MISSING_REGISTRATIONS\0\u{1}UNAUTHORIZED_REGISTRATION\0\u{1}MESSAGE_RECEIVED_INTERNAL_ERROR\0\u{1}MISMATCH_SENDER_ID\0\u{1}QUOTA_EXCEEDED\0\u{1}INVALID_REGISTRATION\0\u{1}INVALID_PACKAGE_NAME\0\u{1}INVALID_APNS_CREDENTIAL\0\u{1}INVALID_PARAMETERS\0\u{1}PAYLOAD_TOO_LARGE\0\u{1}AUTHENTICATION_ERROR\0\u{1}INVALID_TTL\0\u{2}X\u{1}DELIVERED\0\u{1}RELAY_DISPLAYED\0\u{1}RELAY_DISMISSED\0\u{2}b\u{1}DELIVERY_FAILED\0\u{2}d\u{1}RELAY_ACK_TIMEOUT\0\u{1}RELAY_NOT_CONNECTED\0\u{1}FALLBACK_SENT\0\u{2}F\u{3}E2EE_DECRYPT_FAILED\0\u{1}E2EE_SKIPPED_NO_KEY\0")
 }
 
 nonisolated extension Sinch_Push_Events_V1beta1_PushEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {

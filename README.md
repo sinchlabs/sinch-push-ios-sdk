@@ -1,12 +1,12 @@
 # SinchPushSDK
 
 The Sinch push SDK for iOS. It gives an app an identity and an access token, APNs
-subscriptions, the foreground push relay, delivery reports, in-app message alerts and OTP verification.
+subscriptions, the foreground push relay, delivery reports, in-app message alerts, OTP verification and opted-in encrypted pushes.
 It is a standalone package: it does not contain chat, and it does not depend on a chat
 SDK.
 
 The Notification Service Extension is a product of its own,
-`SinchPushSDKNotificationExtension`, which is Foundation and UserNotifications only.
+`SinchPushSDKNotificationExtension`, which uses system frameworks and has no third-party dependencies.
 
 - [Requirements](#requirements)
 - [Installation](#installation)
@@ -15,6 +15,7 @@ The Notification Service Extension is a product of its own,
 - [Quick start](#quick-start)
 - [Permissions](#permissions)
 - [Notification Service Extension and App Group](#notification-service-extension-and-app-group)
+- [Encrypted pushes](#encrypted-pushes)
 - [Push relay](#push-relay)
 - [In-app message alerts](#in-app-message-alerts)
 - [OTP verification](#otp-verification)
@@ -48,7 +49,7 @@ paste the URL, then select the product for the target.
 
 ### CocoaPods
 
-The pods live in our own spec repo, not on trunk. Add both sources:
+Use the Sinch specs repo for current releases. Keep the CocoaPods CDN source for other pods.
 
 ```ruby
 source 'https://github.com/sinchlabs/sinch-ios-specs.git'
@@ -243,6 +244,60 @@ final class NotificationService: UNNotificationServiceExtension {
 The app must also forward `handleEventsForBackgroundURLSession` (see above) so the SDK
 learns the result of the upload. Step-by-step setup, signing, memory limits and
 troubleshooting: [`Documentation/NotificationServiceExtension.md`](Documentation/NotificationServiceExtension.md).
+
+## Encrypted pushes
+
+E2EE is opt-in and uses system CryptoKit on iOS 17 and later. iOS 16 continues to
+receive pushes and report delivery through the existing APIs. Sinch Push seals
+the content to the device's public key when sealing is enabled for your app.
+Use an HTTPS Push endpoint that supports sealed-message fetch over gRPC-Web.
+
+To open sealed content before a notification is shown, set
+`notificationExtensionConfigured: true` in the app initialization options and
+give the app and extension the same App Group.
+
+```swift
+let options = SinchPushInitializeOptions(
+    appGroup: "group.com.example.app",
+    notificationExtensionConfigured: true
+)
+```
+
+In the extension, use the session overload and forward the system expiry callback.
+
+```swift
+import UserNotifications
+import SinchPushSDKNotificationExtension
+
+final class NotificationService: UNNotificationServiceExtension {
+    private let appGroup = "group.com.example.app"
+    private var expireRequest: (() -> Void)?
+
+    override func didReceive(
+        _ request: UNNotificationRequest,
+        withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
+    ) {
+        if #available(iOS 17, *) {
+            let session = SinchPushNotificationExtension.didReceive(
+                request, appGroup: appGroup, contentHandler: contentHandler
+            )
+            expireRequest = { session.timeWillExpire() }
+        } else {
+            SinchPushNotificationExtension.didReceive(request, appGroup: appGroup)
+            contentHandler(request.content)
+        }
+    }
+
+    override func serviceExtensionTimeWillExpire() {
+        expireRequest?()
+    }
+}
+```
+
+For app-only decryption, set `e2eeWithoutNotificationExtension: true` instead.
+APNs shows the fallback while the app is closed, and the SDK can open the message
+when the app receives or opens it. Read the device's E2EE mode and key status at
+`SinchPushSDK.shared.e2ee.status`.
 
 ## Push relay
 

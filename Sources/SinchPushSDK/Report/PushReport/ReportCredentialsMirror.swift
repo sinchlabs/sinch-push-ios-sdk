@@ -99,3 +99,43 @@ final class MirroringAuthStorage: AuthStorage, @unchecked Sendable {
         if isCurrent() { mirror.clear() }
     }
 }
+
+
+/// Keeps a newly issued authorization usable during queue binding while cold restoration still sees the previous owner.
+final class PendingIdentityAuthStorage: AuthStorage, @unchecked Sendable {
+    private let base: AuthStorage
+    private let lock = NSLock()
+    private var pending: AuthModel?
+    private var canPersist = false
+
+    init(base: AuthStorage) { self.base = base }
+
+    func read() -> AuthModel? {
+        lock.withLock { pending ?? base.read() }
+    }
+
+    func save(_ token: AuthModel) {
+        lock.withLock {
+            if canPersist {
+                base.save(token)
+            } else {
+                pending = token
+            }
+        }
+    }
+
+    func allowPersistence() {
+        lock.withLock {
+            canPersist = true
+            if let pending { base.save(pending) }
+            pending = nil
+        }
+    }
+
+    func deleteToken() {
+        lock.withLock {
+            pending = nil
+            base.deleteToken()
+        }
+    }
+}

@@ -20,6 +20,8 @@ protocol PushRepository: Sendable {
 
     func subscribe(token: String, deviceInfo: DeviceInfo?,
                    completion: @escaping @Sendable (Result<String?, Error>) -> Void)
+    func subscribe(token: String, deviceInfo: DeviceInfo?, encryptionKey: E2eeSubscribeKey,
+                   completion: @escaping @Sendable (Result<String?, Error>) -> Void)
 }
 
 extension PushRepository {
@@ -27,6 +29,15 @@ extension PushRepository {
                    completion: @escaping @Sendable (Result<String?, Error>) -> Void) {
         sendDeviceToken(token: token, deviceInfo: deviceInfo) { completion($0.map { nil }) }
     }
+    func subscribe(token: String, deviceInfo: DeviceInfo?, encryptionKey: E2eeSubscribeKey,
+                   completion: @escaping @Sendable (Result<String?, Error>) -> Void) {
+        guard encryptionKey == .none else {
+            completion(.failure(PushRepositoryError.internalError))
+            return
+        }
+        subscribe(token: token, deviceInfo: deviceInfo, completion: completion)
+    }
+
 }
 
 final class DefaultPushRepository: PushRepository, @unchecked Sendable {
@@ -57,33 +68,28 @@ final class DefaultPushRepository: PushRepository, @unchecked Sendable {
 
     @discardableResult
     func sendDeviceToken(token: String, deviceInfo: DeviceInfo?) async throws -> String? {
-        guard let client = self.client?.grpcWebClient else {
-            throw PushRepositoryError.internalError
-        }
+        try await subscribe(request: subscription(token: token, deviceInfo: deviceInfo, encryptionKey: .none),
+                            headers: metadata.headers(token: try? authDataSource.currentAccessToken()))
+    }
 
-        let request = Self.subscribeRequest(token: token,
-                                            config: authDataSource.currentConfigID,
-                                            deviceInfo: deviceInfo)
-        let headers = metadata.headers(token: try? authDataSource.currentAccessToken())
+    private func subscription(token: String, deviceInfo: DeviceInfo?, encryptionKey: E2eeSubscribeKey)
+        -> Sinch_Push_Sdk_V1beta1_SubscribeRequest {
+        Self.subscribeRequest(token: token, config: authDataSource.currentConfigID,
+                              deviceInfo: deviceInfo, encryptionKey: encryptionKey)
+    }
 
-        do {
-            let response: Sinch_Push_Sdk_V1beta1_SubscribeResponse = try await client.unary(
-                path: Path.subscribe,
-                request: request,
-                metadata: headers,
-                timeout: Self.callTimeout)
-            return response.hasSubscriberID ? response.subscriberID : nil
-        } catch _ as AuthDataSourceError {
-            throw PushRepositoryError.internalError
-        } catch {
-            throw error
-        }
+    private func subscribe(request: Sinch_Push_Sdk_V1beta1_SubscribeRequest, headers: [String: String]) async throws -> String? {
+        guard let client = self.client?.grpcWebClient else { throw PushRepositoryError.internalError }
+        let response: Sinch_Push_Sdk_V1beta1_SubscribeResponse = try await client.unary(
+            path: Path.subscribe, request: request, metadata: headers, timeout: Self.callTimeout)
+        return response.hasSubscriberID ? response.subscriberID : nil
     }
 
     /// Omits empty optional fields, and all device fields when the installation id is unavailable.
     static func subscribeRequest(token: String,
                                  config: String,
-                                 deviceInfo: DeviceInfo?) -> Sinch_Push_Sdk_V1beta1_SubscribeRequest {
+                                 deviceInfo: DeviceInfo?,
+                                 encryptionKey: E2eeSubscribeKey = .none) -> Sinch_Push_Sdk_V1beta1_SubscribeRequest {
         Sinch_Push_Sdk_V1beta1_SubscribeRequest.with {
             if !token.isEmpty {
                 $0.token = token
@@ -92,6 +98,18 @@ final class DefaultPushRepository: PushRepository, @unchecked Sendable {
                 $0.config = config
             }
             guard let info = deviceInfo?.subscribable else { return }
+            switch encryptionKey {
+            case .none:
+                break
+            case .key(let kid, let publicKey, let createdAt):
+                $0.encryptionKey = Sinch_Push_Sdk_V1beta1_DeviceEncryptionKey.with {
+                    $0.publicKey = publicKey
+                    $0.keyID = kid
+                    $0.createdAtUnixSeconds = createdAt
+                }
+            case .withdraw:
+                $0.encryptionKey = Sinch_Push_Sdk_V1beta1_DeviceEncryptionKey()
+            }
             $0.installationID = info.installationId
             // Subscribe uses the push platform enum, not the WebSocket enum.
             $0.platform = .ios
@@ -149,9 +167,17 @@ final class DefaultPushRepository: PushRepository, @unchecked Sendable {
 
     func subscribe(token: String, deviceInfo: DeviceInfo?,
                    completion: @escaping @Sendable (Result<String?, Error>) -> Void) {
+        subscribe(token: token, deviceInfo: deviceInfo, encryptionKey: .none, completion: completion)
+    }
+
+    func subscribe(token: String, deviceInfo: DeviceInfo?, encryptionKey: E2eeSubscribeKey,
+                   completion: @escaping @Sendable (Result<String?, Error>) -> Void) {
+        // The next identity can replace the token in storage while this task is being scheduled.
+        let request = subscription(token: token, deviceInfo: deviceInfo, encryptionKey: encryptionKey)
+        let headers = metadata.headers(token: try? authDataSource.currentAccessToken())
         Task {
             do {
-                completion(.success(try await sendDeviceToken(token: token, deviceInfo: deviceInfo)))
+                completion(.success(try await subscribe(request: request, headers: headers)))
             } catch {
                 completion(.failure(error))
             }

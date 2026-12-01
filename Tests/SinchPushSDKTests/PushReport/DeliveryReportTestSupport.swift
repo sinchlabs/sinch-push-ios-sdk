@@ -5,22 +5,25 @@ import Foundation
 /// An in-memory store that counts its saves.
 final class FakeDeliveryReportStore: DeliveryReportStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var reports: [DeliveryReport]
+    private var snapshot: DeliveryReportSnapshot
     private var saves = 0
+    var permitsSave = true
 
     init(reports: [DeliveryReport] = []) {
-        self.reports = reports
+        snapshot = DeliveryReportSnapshot(reports: reports)
     }
 
     var saveCount: Int { lock.withLock { saves } }
-    var stored: [DeliveryReport] { lock.withLock { reports } }
+    var stored: [DeliveryReport] { lock.withLock { snapshot.reports } }
 
-    func loadDeliveryReports() -> [DeliveryReport] { stored }
+    func loadSnapshot() -> DeliveryReportSnapshot? { lock.withLock { snapshot } }
 
-    func saveDeliveryReports(_ reports: [DeliveryReport]) {
+    func saveSnapshot(_ snapshot: DeliveryReportSnapshot) -> Bool {
         lock.withLock {
-            self.reports = reports
+            guard permitsSave else { return false }
+            self.snapshot = snapshot
             saves += 1
+            return true
         }
     }
 }

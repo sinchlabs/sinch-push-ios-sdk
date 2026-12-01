@@ -19,7 +19,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-protobuf.git", from: "1.38.0", traits: [])
     ],
     targets: [
-        // Shared by the app and the Notification Service Extension: Foundation, UserNotifications and os only.
+        // Shared by the app and the Notification Service Extension. It uses system frameworks.
         .target(name: "SinchPushSDKNotificationExtension"),
         .target(
             name: "SinchPushSDK",
@@ -39,7 +39,8 @@ let package = Package(
             resources: [
                 // Relay wire fixtures.
                 .copy("PushSocket/Fixtures"),
-                .process("Otp/Fixtures")
+                .process("Otp/Fixtures"),
+                .copy("NotificationExtension/E2eeFixtures")
             ]
         )
     ],

@@ -2,7 +2,12 @@ import Foundation
 import SinchPushSDKNotificationExtension
 import os
 
-/// One APNs delivery, waiting to be reported to sinch-push.
+enum DeliveryReportEvent: String, Codable, Equatable, Sendable {
+    case delivered
+    case e2eeDecryptFailed
+}
+
+/// One APNs event waiting to be reported to sinch-push.
 struct DeliveryReport: Codable, Equatable, Sendable {
     /// The message the push carried.
     let messageID: String
@@ -13,46 +18,94 @@ struct DeliveryReport: Codable, Equatable, Sendable {
     /// Set while a background upload carries the delivery: the normal flush leaves it alone until then (milliseconds
     /// since the Unix epoch). Absent in deliveries persisted before the uploads existed.
     var inFlightUntilMs: Int64?
+    /// Older outboxes stored only delivery events.
+    private let event: DeliveryReportEvent?
+    var eventKind: DeliveryReportEvent { event ?? .delivered }
 
-    init(messageID: String, subscriberID: String, enqueuedAtMs: Int64, inFlightUntilMs: Int64? = nil) {
+    init(messageID: String, subscriberID: String, enqueuedAtMs: Int64, inFlightUntilMs: Int64? = nil,
+         event: DeliveryReportEvent? = nil) {
         self.messageID = messageID
         self.subscriberID = subscriberID
         self.enqueuedAtMs = enqueuedAtMs
         self.inFlightUntilMs = inFlightUntilMs
+        self.event = event
     }
 
     /// Whether two deliveries are the same one.
     func isSameDelivery(as other: DeliveryReport) -> Bool {
+        matchesMessage(of: other) && eventKind == other.eventKind
+    }
+
+    func matchesMessage(of other: DeliveryReport) -> Bool {
         messageID == other.messageID && subscriberID == other.subscriberID
     }
 }
 
-/// Where the queued deliveries are persisted.
-protocol DeliveryReportStore: AnyObject, Sendable {
-    func loadDeliveryReports() -> [DeliveryReport]
-    func saveDeliveryReports(_ reports: [DeliveryReport])
+/// The server identifies report events by message, subscriber and event type.
+struct DeliveryReportID: Codable, Equatable, Sendable {
+    let messageID: String
+    let subscriberID: String
+    let event: DeliveryReportEvent
+
+    init(_ report: DeliveryReport) {
+        messageID = report.messageID
+        subscriberID = report.subscriberID
+        event = report.eventKind
+    }
 }
 
-/// `UserDefaults`-backed store for the deliveries, under a key of its own.
-final class UserDefaultsDeliveryReportStore: DeliveryReportStore, @unchecked Sendable {
-    private enum Key {
-        static let outbox = "com.sinch.push.deliveryReports.outbox"
-    }
+struct DeliveryReportSnapshot: Codable, Sendable {
+    var reports: [DeliveryReport] = []
+    var stagedFailures: [DeliveryReportID] = []
+    var owner: String?
+}
 
+protocol DeliveryReportStore: AnyObject, Sendable {
+    func loadSnapshot() -> DeliveryReportSnapshot?
+    func saveSnapshot(_ snapshot: DeliveryReportSnapshot) -> Bool
+}
+
+extension DeliveryReportStore {
+    func loadDeliveryReports() -> [DeliveryReport] { loadSnapshot()?.reports ?? [] }
+
+    @discardableResult
+    func saveDeliveryReports(_ reports: [DeliveryReport]) -> Bool {
+        saveSnapshot(DeliveryReportSnapshot(reports: reports))
+    }
+}
+
+/// Saves the queue and the receipts for extension handoffs in the same atomic write.
+final class FileDeliveryReportStore: DeliveryReportStore, @unchecked Sendable {
+    private static let legacyKey = "com.sinch.push.deliveryReports.outbox"
+    private let container: ReportContainer
     private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard) {
+    init(container: ReportContainer = ReportContainer(), defaults: UserDefaults = .standard) {
+        self.container = container
         self.defaults = defaults
     }
 
-    func loadDeliveryReports() -> [DeliveryReport] {
-        guard let data = defaults.data(forKey: Key.outbox) else { return [] }
-        return (try? JSONDecoder().decode([DeliveryReport].self, from: data)) ?? []
+    private var fileURL: URL? { container.directory?.appendingPathComponent("delivery-report-outbox.json") }
+
+    func loadSnapshot() -> DeliveryReportSnapshot? {
+        guard let fileURL else { return nil }
+        do {
+            return try JSONDecoder().decode(DeliveryReportSnapshot.self, from: Data(contentsOf: fileURL))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            let legacy = defaults.data(forKey: Self.legacyKey).flatMap {
+                try? JSONDecoder().decode([DeliveryReport].self, from: $0)
+            }
+            return DeliveryReportSnapshot(reports: legacy ?? [])
+        } catch {
+            return nil
+        }
     }
 
-    func saveDeliveryReports(_ reports: [DeliveryReport]) {
-        guard let data = try? JSONEncoder().encode(reports) else { return }
-        defaults.set(data, forKey: Key.outbox)
+    func saveSnapshot(_ snapshot: DeliveryReportSnapshot) -> Bool {
+        guard let fileURL, let data = try? JSONEncoder().encode(snapshot),
+              container.write(data, to: fileURL) else { return false }
+        defaults.removeObject(forKey: Self.legacyKey)
+        return true
     }
 }
 
@@ -74,114 +127,181 @@ final class DeliveryReportOutbox: Sendable {
     /// How long a delivery is kept before it is dropped at flush time.
     static let ttlMs: Int64 = 72 * 60 * 60 * 1000
 
-    private struct State {
-        var reports: [DeliveryReport] = []
-        /// Loaded on first use, so deliveries persisted before construction are queued.
-        var didLoad = false
-    }
-
     private let store: DeliveryReportStore
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let state = OSAllocatedUnfairLock<DeliveryReportSnapshot?>(initialState: nil)
 
     init(store: DeliveryReportStore) {
         self.store = store
     }
 
-    /// Queues a delivery. Returns `false` when the same delivery is already queued.
-    @discardableResult
-    func enqueue(messageID: String, subscriberID: String, enqueuedAtMs: Int64) -> Bool {
-        let report = DeliveryReport(messageID: messageID, subscriberID: subscriberID, enqueuedAtMs: enqueuedAtMs)
-        return state.withLock { state in
-            loadIfNeeded(&state)
-            guard !state.reports.contains(where: { $0.isSameDelivery(as: report) }) else { return false }
-            state.reports.append(report)
-            while state.reports.count > Self.capacity { state.reports.removeFirst() }
-            store.saveDeliveryReports(state.reports)
-            return true
+    /// Claims the queue before opening a reporting session. Queues from another owner are retired atomically.
+    func bindOwner(_ owner: String, acceptsLegacyQueue: Bool) -> Bool {
+        state.withLock { state in
+            guard let current = load(&state) else { return false }
+            if current.owner == owner { return true }
+            var next = current.owner == nil && acceptsLegacyQueue ? current : DeliveryReportSnapshot()
+            next.owner = owner
+            return save(next, to: &state)
         }
     }
 
-    /// The next deliveries to send, oldest first. Deliveries past their time to live are dropped. The ones a
-    /// background upload carries are left out until that upload fails or ``inFlightDurationMs`` has passed.
-    func nextBatch(nowMs: Int64, limit: Int) -> [DeliveryReport] {
-        state.withLock { state in
-            loadIfNeeded(&state)
-            let expired = state.reports.filter { nowMs - $0.enqueuedAtMs > Self.ttlMs }
-            if !expired.isEmpty {
-                state.reports.removeAll { report in expired.contains { $0.isSameDelivery(as: report) } }
-                store.saveDeliveryReports(state.reports)
+    /// Queues a delivery. Returns whether it was newly persisted.
+    @discardableResult
+    func enqueue(messageID: String, subscriberID: String, enqueuedAtMs: Int64) -> Bool {
+        let delivery = DeliveryReport(messageID: messageID, subscriberID: subscriberID, enqueuedAtMs: enqueuedAtMs)
+        return state.withLock { state in
+            guard var next = load(&state), append(delivery, to: &next) else { return false }
+            return save(next, to: &state)
+        }
+    }
+
+    /// Returns true once this event is durably staged, including a retry after the queue has already sent it.
+    @discardableResult
+    func enqueueFailure(messageID: String, subscriberID: String, enqueuedAtMs: Int64,
+                        deliveryAccepted: Bool, owner: String? = nil) -> Bool {
+        let failure = DeliveryReport(messageID: messageID, subscriberID: subscriberID, enqueuedAtMs: enqueuedAtMs,
+                                     event: .e2eeDecryptFailed)
+        return state.withLock { state in
+            guard var next = load(&state), owner == nil || owner == next.owner else { return false }
+            let id = DeliveryReportID(failure)
+            if next.stagedFailures.contains(id) { return true }
+            if !next.reports.contains(where: { $0.isSameDelivery(as: failure) }) {
+                if !deliveryAccepted {
+                    _ = append(DeliveryReport(messageID: messageID, subscriberID: subscriberID,
+                                              enqueuedAtMs: enqueuedAtMs), to: &next)
+                }
+                _ = append(failure, to: &next)
             }
-            return Array(state.reports.lazy.filter { ($0.inFlightUntilMs ?? 0) <= nowMs }.prefix(limit))
+            next.stagedFailures.append(id)
+            if next.stagedFailures.count > Self.capacity * 2 {
+                next.stagedFailures.removeFirst(next.stagedFailures.count - Self.capacity * 2)
+            }
+            return save(next, to: &state)
+        }
+    }
+
+    func containsDelivery(messageID: String, subscriberID: String) -> Bool {
+        let delivery = DeliveryReport(messageID: messageID, subscriberID: subscriberID, enqueuedAtMs: 0)
+        return state.withLock { state in
+            load(&state)?.reports.contains { $0.isSameDelivery(as: delivery) } ?? false
+        }
+    }
+
+    private func append(_ report: DeliveryReport, to snapshot: inout DeliveryReportSnapshot) -> Bool {
+        guard !snapshot.reports.contains(where: { $0.isSameDelivery(as: report) }) else { return false }
+        // Keep the delivery prerequisite when appending its failure at capacity.
+        if snapshot.reports.count >= Self.capacity,
+           let index = snapshot.reports.firstIndex(where: { !$0.matchesMessage(of: report) }) {
+            let dropped = snapshot.reports.remove(at: index)
+            if dropped.eventKind == .delivered {
+                snapshot.reports.removeAll { $0.matchesMessage(of: dropped) }
+            }
+        }
+        snapshot.reports.append(report)
+        return true
+    }
+
+    /// Failure events wait until the corresponding delivery is accepted, including when a background upload owns it.
+    func nextBatch(nowMs: Int64, limit: Int, deliveriesOnly: Bool = false) -> [DeliveryReport] {
+        state.withLock { state in
+            guard var snapshot = load(&state) else { return [] }
+            let expired = snapshot.reports.filter { nowMs - $0.enqueuedAtMs > Self.ttlMs }
+            if !expired.isEmpty {
+                snapshot.reports.removeAll { report in
+                    expired.contains {
+                        $0.isSameDelivery(as: report) || ($0.eventKind == .delivered && $0.matchesMessage(of: report))
+                    }
+                }
+                guard save(snapshot, to: &state) else { return [] }
+            }
+            let deliveries = Set(snapshot.reports.lazy.filter { $0.eventKind == .delivered }.map {
+                ReportedDelivery(messageID: $0.messageID, subscriberID: $0.subscriberID)
+            })
+            let ready = snapshot.reports.filter { report in
+                guard (report.inFlightUntilMs ?? 0) <= nowMs else { return false }
+                if report.eventKind == .delivered { return true }
+                let identity = ReportedDelivery(messageID: report.messageID, subscriberID: report.subscriberID)
+                return !deliveriesOnly && !deliveries.contains(identity)
+            }
+            // One event kind per request. A rejection of 700 cannot discard unrelated deliveries.
+            guard let kind = ready.first?.eventKind else { return [] }
+            return Array(ready.lazy.filter { $0.eventKind == kind }.prefix(limit))
         }
     }
 
     /// Marks the deliveries as carried by a background upload.
-    func markInFlight(_ reports: [DeliveryReport], untilMs: Int64) {
+    @discardableResult
+    func markInFlight(_ reports: [DeliveryReport], untilMs: Int64) -> Bool {
         setInFlight(untilMs, for: reports)
     }
 
     /// Hands the deliveries back to the normal flush, as their upload failed.
     func clearInFlight(_ reports: [DeliveryReport]) {
-        setInFlight(nil, for: reports)
+        _ = setInFlight(nil, for: reports)
     }
 
     /// Whether a background upload carries the delivery.
     func isInFlight(_ report: DeliveryReport, nowMs: Int64) -> Bool {
         state.withLock { state in
-            loadIfNeeded(&state)
-            return state.reports.contains { $0.isSameDelivery(as: report) && ($0.inFlightUntilMs ?? 0) > nowMs }
+            load(&state)?.reports.contains {
+                $0.isSameDelivery(as: report) && ($0.inFlightUntilMs ?? 0) > nowMs
+            } ?? false
         }
     }
 
-    private func setInFlight(_ untilMs: Int64?, for reports: [DeliveryReport]) {
-        guard !reports.isEmpty else { return }
-        state.withLock { state in
-            loadIfNeeded(&state)
-            for index in state.reports.indices where reports.contains(where: { $0.isSameDelivery(as: state.reports[index]) }) {
-                state.reports[index].inFlightUntilMs = untilMs
+    private func setInFlight(_ untilMs: Int64?, for reports: [DeliveryReport]) -> Bool {
+        guard !reports.isEmpty else { return true }
+        return state.withLock { state in
+            guard var next = load(&state) else { return false }
+            for index in next.reports.indices where reports.contains(where: { $0.isSameDelivery(as: next.reports[index]) }) {
+                next.reports[index].inFlightUntilMs = untilMs
             }
-            store.saveDeliveryReports(state.reports)
+            return save(next, to: &state)
         }
     }
 
     /// Removes the deliveries the server accepted.
-    func remove(_ reports: [DeliveryReport]) {
-        guard !reports.isEmpty else { return }
-        state.withLock { state in
-            loadIfNeeded(&state)
-            state.reports.removeAll { report in reports.contains { $0.isSameDelivery(as: report) } }
-            store.saveDeliveryReports(state.reports)
+    @discardableResult
+    func remove(_ reports: [DeliveryReport], includingDependentFailures: Bool = false) -> Bool {
+        guard !reports.isEmpty else { return true }
+        return state.withLock { state in
+            guard var next = load(&state) else { return false }
+            next.reports.removeAll { report in
+                reports.contains {
+                    $0.isSameDelivery(as: report)
+                        || (includingDependentFailures && $0.eventKind == .delivered && $0.matchesMessage(of: report))
+                }
+            }
+            return save(next, to: &state)
         }
     }
 
-    /// Drops every queued delivery.
-    func clear() {
+    /// Drops the queue and its receipts.
+    @discardableResult
+    func clear() -> Bool {
+        state.withLock { state in save(DeliveryReportSnapshot(), to: &state) }
+    }
+
+    var hasPendingE2eeFailures: Bool {
         state.withLock { state in
-            state.reports = []
-            state.didLoad = true
-            store.saveDeliveryReports([])
+            load(&state)?.reports.contains { $0.eventKind == .e2eeDecryptFailed } ?? false
         }
     }
 
-    /// Whether nothing is queued.
-    var isEmpty: Bool {
-        state.withLock { state in
-            loadIfNeeded(&state)
-            return state.reports.isEmpty
-        }
-    }
+    var isEmpty: Bool { count == 0 }
 
-    /// The number of queued deliveries.
     var count: Int {
-        state.withLock { state in
-            loadIfNeeded(&state)
-            return state.reports.count
-        }
+        state.withLock { state in load(&state)?.reports.count ?? 0 }
     }
 
-    private func loadIfNeeded(_ state: inout State) {
-        guard !state.didLoad else { return }
-        state.didLoad = true
-        state.reports = store.loadDeliveryReports()
+    private func load(_ snapshot: inout DeliveryReportSnapshot?) -> DeliveryReportSnapshot? {
+        if snapshot == nil { snapshot = store.loadSnapshot() }
+        return snapshot
+    }
+
+    private func save(_ next: DeliveryReportSnapshot, to snapshot: inout DeliveryReportSnapshot?) -> Bool {
+        guard store.saveSnapshot(next) else { return false }
+        snapshot = next
+        return true
     }
 }

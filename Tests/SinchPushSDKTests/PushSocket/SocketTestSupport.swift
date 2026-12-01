@@ -186,6 +186,7 @@ final class FakeNotificationPresenter: NotificationPresenting, @unchecked Sendab
     var acceptsPost = false
     private(set) var posted: [SocketMessageEvent] = []
     private(set) var postedAlerting: [Bool] = []
+    private(set) var replacements: [(DeliveredNotificationMatch, SocketMessageEvent)] = []
     var onPost: ((SocketMessageEvent) -> Void)?
     /// When `true` the completion of a post is held until ``completeDeferred(_:)``.
     var defersCompletions = false
@@ -198,7 +199,8 @@ final class FakeNotificationPresenter: NotificationPresenting, @unchecked Sendab
     }
 
     func post(
-        _ message: SocketMessageEvent, alerting: Bool, completion: @escaping @Sendable (Bool) -> Void
+        _ message: SocketMessageEvent, alerting: Bool, scope: SocketPresentationScope,
+        completion: @escaping @Sendable (Bool) -> Void
     ) {
         posted.append(message)
         postedAlerting.append(alerting)
@@ -209,19 +211,41 @@ final class FakeNotificationPresenter: NotificationPresenting, @unchecked Sendab
         }
         completion(acceptsPost)
     }
+
+    func replaceDelivered(_ delivered: DeliveredNotificationMatch, with message: SocketMessageEvent,
+                          scope: SocketPresentationScope, canReplace: @escaping @MainActor @Sendable () -> Bool) {
+        replacements.append((delivered, message))
+    }
 }
 
 final class FakeDeliveredNotifications: DeliveredNotificationLookup, @unchecked Sendable {
     var delivered: Set<String> = []
+    var apns: [DeliveredNotificationMatch] = []
     private(set) var asked: [String] = []
     /// When `false` the answer is held until ``flush()``.
     var answersInline = true
     private var pending: [@Sendable () -> Void] = []
 
-    func isDelivered(identifier: String, completion: @escaping @Sendable (Bool) -> Void) {
-        asked.append(identifier)
-        let answer: @Sendable () -> Void = { [self] in completion(delivered.contains(identifier)) }
+    func deliveredNotification(
+        forMessageId messageId: String, completion: @escaping @Sendable (DeliveredNotificationMatch?) -> Void
+    ) {
+        asked.append(messageId)
+        allDelivered { completion(Self.match(forMessageId: messageId, among: $0)) }
+    }
+
+    func allDelivered(completion: @escaping @Sendable ([DeliveredNotificationMatch]) -> Void) {
+        let answer: @Sendable () -> Void = { [self] in
+            let socket = delivered.sorted().map {
+                DeliveredNotificationMatch(identifier: $0, userInfo: ["source": "socket"])
+            }
+            completion(apns + socket)
+        }
         if answersInline { answer() } else { pending.append(answer) }
+    }
+
+    func removeDelivered(identifiers: [String]) {
+        delivered.subtract(identifiers)
+        apns.removeAll { identifiers.contains($0.identifier) }
     }
 
     func flush() {

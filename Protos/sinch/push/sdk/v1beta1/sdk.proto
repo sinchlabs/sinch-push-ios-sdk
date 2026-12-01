@@ -1,6 +1,6 @@
 // Trimmed copy of DevApp/proto/sinch/push/sdk/v1beta1/sdk.proto (Sinch push SDK v1beta1).
 //
-// Includes the standalone SDK's push and OTP messages and keeps the previously generated message types.
+// Includes the standalone SDK's push, OTP and E2EE messages and keeps the previously generated message types.
 //
 // Upstream: DevApp/proto/sinch/push/sdk/v1beta1/sdk.proto
 
@@ -10,6 +10,23 @@ package sinch.push.sdk.v1beta1;
 
 import "sinch/push/events/v1beta1/events.proto";
 import "sinch/push/v1beta1/resources.proto";
+import "google/protobuf/empty.proto";
+
+service SdkService {
+  rpc Subscribe(SubscribeRequest) returns (SubscribeResponse) {}
+  rpc Unsubscribe(UnsubscribeRequest) returns (google.protobuf.Empty) {}
+  rpc GetPublicKey(GetPublicKeyRequest) returns (GetPublicKeyResponse) {}
+  rpc JoinGroups(GroupsRequest) returns (google.protobuf.Empty) {}
+  rpc LeaveGroups(GroupsRequest) returns (google.protobuf.Empty) {}
+  rpc GetGroups(GetGroupsRequest) returns (GetGroupsResponse) {}
+  rpc ReportEvents(ReportEventsRequest) returns (google.protobuf.Empty) {}
+  rpc ListPendingOtpRequests(ListPendingOtpRequestsRequest) returns (ListPendingOtpRequestsResponse) {}
+  rpc RespondOtp(RespondOtpRequest) returns (RespondOtpResponse) {}
+  rpc GetOtpTemplate(GetOtpTemplateRequest) returns (GetOtpTemplateResponse) {}
+
+  // The fetch token is the credential for this call.
+  rpc GetSealedMessage(GetSealedMessageRequest) returns (GetSealedMessageResponse) {}
+}
 
 message SubscribeRequest {
   // Legacy: config ulID, NOT full name
@@ -30,6 +47,26 @@ message SubscribeRequest {
   // iOS bundle ID or Android application ID.
   optional string bundle_id = 9;
   optional sinch.push.v1beta1.resources.BackgroundServiceState background_service = 10;
+  // Field 11 is reserved elsewhere for attestation.
+  // Absent leaves the server's keys intact. Present with an empty public_key withdraws them.
+  optional DeviceEncryptionKey encryption_key = 12;
+}
+
+message DeviceEncryptionKey {
+  // 32 raw X25519 bytes, little-endian. Empty withdraws the keys for this installation.
+  bytes public_key = 1;
+  // Base64url without padding of SHA-256(public_key)[0:8].
+  string key_id = 2;
+  int64 created_at_unix_seconds = 3;
+}
+
+message GetSealedMessageRequest {
+  string fetch_token = 1;
+}
+
+message GetSealedMessageResponse {
+  bytes envelope = 1;
+  int64 expires_at_unix_seconds = 2;
 }
 
 message SubscribeResponse {

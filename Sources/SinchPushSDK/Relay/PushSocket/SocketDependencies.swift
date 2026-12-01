@@ -68,6 +68,13 @@ protocol AppLifecycleObserving: AnyObject {
     func stopObserving()
 }
 
+/// Captured when the message was opened. Checked again where the notification is presented.
+struct SocketPresentationScope: Sendable {
+    let isCurrent: @Sendable () -> Bool
+    let ownerStamp: String?
+    let isCurrentOwner: @Sendable () -> Bool
+}
+
 /// Posts the local notification for a socket message.
 protocol NotificationPresenting: AnyObject, Sendable {
     /// Post a notification for `message`. The completion reports whether the
@@ -77,16 +84,83 @@ protocol NotificationPresenting: AnyObject, Sendable {
     func post(
         _ message: SocketMessageEvent,
         alerting: Bool,
+        scope: SocketPresentationScope,
         completion: @escaping @Sendable (Bool) -> Void)
 
     /// Whether the host app has registered an in-app handler.
     var handlerRegistered: Bool { get set }
+
+    /// Replaces the notification `delivered` (found in the notification centre) with the content of `message`,
+    /// silently and under its own identifier, keeping its category and thread (F7).
+    /// Recheck eligibility on the main actor after any asynchronous lookup, immediately before submitting the request.
+    /// The original presentation already accounted for any DISPLAYED report. The default posts nothing.
+    func replaceDelivered(_ delivered: DeliveredNotificationMatch, with message: SocketMessageEvent,
+                          scope: SocketPresentationScope, canReplace: @escaping @MainActor @Sendable () -> Bool)
+}
+
+extension NotificationPresenting {
+    func replaceDelivered(_ delivered: DeliveredNotificationMatch, with message: SocketMessageEvent,
+                          scope: SocketPresentationScope, canReplace: @escaping @MainActor @Sendable () -> Bool) {}
 }
 
 /// Covers messages APNs delivered while the app was in the background, which the
-/// seen set never saw. The identifier is the message id on both channels.
+/// seen set never saw.
+///
+/// The request identifier of a notification the SDK posted itself is the message id. The system's own APNs notification
+/// has the `apns-collapse-id` as its identifier when sinch-push sets one (it does for installation subscribers: the
+/// tracking id, which is the message id), else a system UUID; it carries the message id in
+/// `userInfo["sinch.push.message_id"]` either way. So the lookup answers with the delivered notification that belongs to a
+/// message, whichever of the two it is, and says who posted it (`source`), because an identifier equal to the message id
+/// does not tell the relay's own notification from an APNs copy with the collapse id.
 protocol DeliveredNotificationLookup: AnyObject, Sendable {
-    func isDelivered(identifier: String, completion: @escaping @Sendable (Bool) -> Void)
+    /// The delivered notification of `messageId`, `nil` when none is in the notification centre.
+    /// A notification whose `userInfo["sinch.push.message_id"]` is `messageId` is found first, one whose request identifier
+    /// is `messageId` next. The answer arrives on an arbitrary queue.
+    func deliveredNotification(forMessageId messageId: String, completion: @escaping @Sendable (DeliveredNotificationMatch?) -> Void)
+
+    /// Every notification in the notification centre (the foreground sweep of sealed pushes, H19). The answer arrives on an
+    /// arbitrary queue. A lookup that cannot list answers with none.
+    func allDelivered(completion: @escaping @Sendable ([DeliveredNotificationMatch]) -> Void)
+
+    /// Takes the notifications with these request identifiers out of the notification centre (the sweep removes the APNs
+    /// copy of a message the relay delivered, and an opened OTP push, H19). A lookup that cannot remove does nothing.
+    func removeDelivered(identifiers: [String])
+}
+
+extension DeliveredNotificationLookup {
+    func allDelivered(completion: @escaping @Sendable ([DeliveredNotificationMatch]) -> Void) {
+        completion([])
+    }
+
+    func removeDelivered(identifiers: [String]) {}
+}
+
+/// A notification found in the notification centre: what a replacement needs to post under its identifier and keep its
+/// category, thread and `userInfo`.
+struct DeliveredNotificationMatch: @unchecked Sendable {
+    var identifier: String
+    var userInfo: [AnyHashable: Any]
+    var categoryIdentifier: String = ""
+    var threadIdentifier: String = ""
+    /// When the system delivered it; the time of the replacement for an entry that was replaced. `nil` when unknown.
+    var date: Date?
+
+    /// The relay's own notification (`SocketNotificationPresenter.makeRequest` stamps `source = "socket"`). Anything else is
+    /// an APNs copy, whatever its identifier is.
+    var isSocketPosted: Bool { PushMessageIdentity.isSocketOriginated(userInfo: userInfo) }
+}
+
+extension DeliveredNotificationLookup {
+    /// Chooses the notification of `messageId` among `delivered`, the rule of
+    /// ``DeliveredNotificationLookup/deliveredNotification(forMessageId:completion:)``.
+    static func match(forMessageId messageId: String, among delivered: [DeliveredNotificationMatch]) -> DeliveredNotificationMatch? {
+        if let byMetadata = delivered.first(where: {
+            ($0.userInfo[PushMessageIdentity.metadataKey] as? String) == messageId
+        }) {
+            return byMetadata
+        }
+        return delivered.first { $0.identifier == messageId }
+    }
 }
 
 /// How a socket notification is styled, separated from `UNNotificationContent` so it is testable.

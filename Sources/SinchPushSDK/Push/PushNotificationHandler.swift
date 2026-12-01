@@ -52,6 +52,29 @@ final class DefaultPushNotificationHandler: PushNotificationHandler, @unchecked 
     private let pushDeviceTokenCoordinator: PushDeviceTokenCoordinator
     private let deviceInfoProvider: DeviceInfoProviding
     private let subscribesOnRepositoryChange: Bool
+    var e2eeKeys: E2eeKeyManager?
+    var canUseE2eeKeys: () -> Bool = { true }
+    var onSubscribed: ((String) -> Void)?
+
+    // Subscription triggers and completions run on the main queue.
+    private var subscriptionEpoch = 0
+    private var subscribing = false
+    private var recheckSubscription = false
+    private var afterSubscription: (@Sendable () -> Void)?
+
+    func retireSubscription() {
+        subscriptionEpoch += 1
+        pushRepository = nil
+    }
+
+    /// Keep a late Subscribe from recreating the subscriber after Unsubscribe.
+    func whenSubscriptionSettles(_ action: @escaping @Sendable () -> Void) {
+        if subscribing {
+            afterSubscription = action
+        } else {
+            action()
+        }
+    }
 
     /// Written on the main thread by `setIdentity`, and every trigger that reads it runs there.
     var pushRepository: PushRepository? {
@@ -194,32 +217,71 @@ final class DefaultPushNotificationHandler: PushNotificationHandler, @unchecked 
         guard let repository = pushRepository, let identityHash = pushDeviceTokenCoordinator.subscribableIdentityHash else {
             return
         }
+        guard !subscribing else {
+            recheckSubscription = true
+            return
+        }
 
         // Without an installation id, Subscribe carries no device fields. A later readable Keychain re-subscribes.
         let deviceInfo = deviceInfoProvider.current().subscribable
-
-        guard let token = pushDeviceTokenCoordinator.getTokenToSend(deviceInfo: deviceInfo, for: identityHash) else {
-            return
-        }
+        let keys = canUseE2eeKeys() ? e2eeKeys : nil
+        let encryptionKey = keys?.prepareSubscribe(identity: e2eeIdentity(deviceInfo: deviceInfo)) ?? .none
+        let resend = encryptionKey != .none && keys?.hasResendRequest == true
+        guard let token = pushDeviceTokenCoordinator.getTokenToSend(
+            deviceInfo: deviceInfo, encryptionKey: encryptionKey, force: resend, for: identityHash
+        ) else { return }
 
         if deviceInfo == nil {
             Logger.warning("installation id unavailable, subscribing without device info")
         }
         Logger.verbose("sending device token")
-        repository.subscribe(token: token, deviceInfo: deviceInfo) { [weak self, coordinator = pushDeviceTokenCoordinator] result in
-            switch result {
-            case .success(let subscriberId):
-                coordinator.recordSubscription(token: token, deviceInfo: deviceInfo, for: identityHash,
-                                               subscriberId: subscriberId)
-                Logger.info("device token updated")
-                // Rechecks on main, so a change made during this Subscribe is sent next.
-                DispatchQueue.main.async { [weak self] in
-                    self?.sendTokenIfNeeded()
+        let epoch = subscriptionEpoch
+        subscribing = true
+        repository.subscribe(token: token, deviceInfo: deviceInfo, encryptionKey: encryptionKey) { [weak self] result in
+            let finish: @Sendable () -> Void = { [weak self] in
+                guard let self else { return }
+                self.subscribing = false
+                var recheck = self.recheckSubscription
+                self.recheckSubscription = false
+                if epoch == self.subscriptionEpoch {
+                    switch result {
+                    case .success(let subscriberId):
+                        // The subscriber id is available to OTP even if local key bookkeeping must be retried.
+                        let committed = keys?.subscribeSucceeded(encryptionKey, fulfilledResend: resend) ?? true
+                        self.pushDeviceTokenCoordinator.recordSubscription(
+                            token: token, deviceInfo: deviceInfo, encryptionKey: encryptionKey, for: identityHash,
+                            subscriberId: subscriberId, recordFingerprint: committed)
+                        if let subscriberId { self.onSubscribed?(subscriberId) }
+                        if committed {
+                            recheck = true
+                            Logger.info("device token updated")
+                        } else {
+                            Logger.warning("device key registration state could not be saved")
+                        }
+                    case .failure(let error):
+                        Logger.warning("device token cannot be updated")
+                        Logger.verbose(error)
+                    }
+                } else {
+                    recheck = true
                 }
-            case .failure(let error):
-                Logger.warning("device token cannot be updated")
-                Logger.verbose(error)
+                if let action = self.afterSubscription {
+                    self.afterSubscription = nil
+                    action()
+                } else if recheck {
+                    // Rechecks on main, so a change made during the Subscribe is sent next.
+                    DispatchQueue.main.async { [weak self] in self?.sendTokenIfNeeded() }
+                }
             }
+            if Thread.isMainThread { finish() } else { DispatchQueue.main.async(execute: finish) }
         }
+    }
+
+    private func e2eeIdentity(deviceInfo: DeviceInfo?) -> E2eeIdentity? {
+        guard let deviceInfo, let token = try? authDataSource?.currentAccessToken(),
+              let claims = RelayJWTClaims(token: token), let appID = claims.appID, let userID = claims.userID else {
+            return nil
+        }
+        return E2eeIdentity(appId: appID, installationId: deviceInfo.installationId, userId: userID)
     }
 }

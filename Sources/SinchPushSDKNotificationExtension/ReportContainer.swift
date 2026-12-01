@@ -71,9 +71,15 @@ package final class ReportContainer: @unchecked Sendable {
     /// container would be killed by the system (0xdead10cc), and must not block another process forever. When the
     /// lock stays taken, `body` runs without it.
     package func withFileLock<T>(named name: String, _ body: () -> T) -> T {
-        guard let url = directory?.appendingPathComponent(name) else { return body() }
+        if let result = withExclusiveFileLock(named: name, body) { return result }
+        return body()
+    }
+
+    /// Runs `body` only if the lock is acquired within the same bounded wait.
+    package func withExclusiveFileLock<T>(named name: String, _ body: () -> T) -> T? {
+        guard let url = directory?.appendingPathComponent(name) else { return nil }
         let descriptor = open(url.path, O_CREAT | O_RDWR, 0o600)
-        guard descriptor >= 0 else { return body() }
+        guard descriptor >= 0 else { return nil }
         var locked = false
         for attempt in 0..<Self.lockAttempts {
             if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
@@ -86,16 +92,24 @@ package final class ReportContainer: @unchecked Sendable {
             if locked { flock(descriptor, LOCK_UN) }
             close(descriptor)
         }
+        guard locked else { return nil }
         return body()
     }
 
     /// Writes `data` atomically, readable after the first unlock so that a background wake can read it.
-    func write(_ data: Data, to url: URL) {
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    /// Returns whether the data was written so the device cannot register a key it failed to store.
+    @discardableResult
+    package func write(_ data: Data, to url: URL) -> Bool {
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            return false
+        }
         var excluded = URLResourceValues()
         excluded.isExcludedFromBackup = true
         var target = url
         try? target.setResourceValues(excluded)
+        return true
     }
 }
 

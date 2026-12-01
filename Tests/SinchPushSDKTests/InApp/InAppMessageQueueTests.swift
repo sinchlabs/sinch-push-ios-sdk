@@ -247,6 +247,20 @@ final class InAppMessageQueueTests: XCTestCase {
         XCTAssertEqual(delegate.dismissedMessages, [text, other])
     }
 
+    func testDismissAllCancelsPresentationDelayedByTheHostsAlert() {
+        spy.host = UIAlertController(title: nil, message: nil, preferredStyle: .alert)
+        XCTAssertTrue(controller.present(text))
+        XCTAssertNotNil(scheduler.pending)
+
+        controller.dismissAll()
+        spy.host = UIViewController()
+        scheduler.runPending()
+
+        XCTAssertTrue(presented.isEmpty)
+        XCTAssertTrue(controller.queue.isEmpty)
+        XCTAssertNil(scheduler.pending)
+    }
+
     // MARK: - Push pipeline seam
 
     func testRelayMetadataIsConsumedOnlyForInAppMessages() {

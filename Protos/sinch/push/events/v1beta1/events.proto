@@ -1,48 +1,194 @@
-// Trimmed copy of DevApp/proto/sinch/push/events/v1beta1/events.proto.
-//
-// Only the PushEventType enum is kept: the upstream file also declares the
-// event query services and their messages, which the push SDK spike does not
-// use. The enum numbers are copied verbatim from upstream.
-//
-// Upstream: DevApp/proto/sinch/push/events/v1beta1/events.proto
-
 syntax = "proto3";
 
 package sinch.push.events.v1beta1;
 
+import "google/protobuf/timestamp.proto";
+
+service EventService {
+  // Summary queries
+  rpc GetProjectSummary(GetProjectSummaryRequest) returns (GetProjectSummaryResponse);
+  rpc GetAppSummary(GetAppSummaryRequest) returns (GetAppSummaryResponse);
+
+  // Event queries
+  rpc ListAppEvents(ListAppEventsRequest) returns (ListAppEventsResponse);
+  rpc ListMessageEvents(ListMessageEventsRequest) returns (ListMessageEventsResponse);
+  rpc ListTraceEvents(ListTraceEventsRequest) returns (ListTraceEventsResponse);
+}
+
+// -----------------------------------------------------------------------------
+// Enums
+// -----------------------------------------------------------------------------
+
+enum PushTrigger {
+  TRIGGER_UNSPECIFIED = 0;
+  CONVAPI = 1;
+  DIRECT = 2;
+  SDK = 3;
+}
+
+enum PushPlatform {
+  PLATFORM_UNSPECIFIED = 0;
+  APNS = 1;
+  FCM = 2;
+  WEBPUSH = 3;
+  HCM = 4;
+  RELAY = 5;
+}
+
 enum PushEventType {
-    UNSPECIFIED = 0;
+  UNSPECIFIED = 0;
 
-    // Dispatched: 100-199
-    DISPATCHED = 100;
+  // Dispatched: 100-199
+  DISPATCHED = 100;
 
-    // Dispatch failures: 200-299
-    INTERNAL_ERROR = 200;
-    MISSING_REGISTRATIONS = 201;
-    UNAUTHORIZED_REGISTRATION = 202;
-    MESSAGE_RECEIVED_INTERNAL_ERROR = 203;
-    MISMATCH_SENDER_ID = 204;
-    QUOTA_EXCEEDED = 205;
-    INVALID_REGISTRATION = 206;
-    INVALID_PACKAGE_NAME = 207;
-    INVALID_APNS_CREDENTIAL = 208;
-    INVALID_PARAMETERS = 209;
-    PAYLOAD_TOO_LARGE = 210;
-    AUTHENTICATION_ERROR = 211;
-    INVALID_TTL = 212;
+  // Dispatch failures: 200-299
+  INTERNAL_ERROR = 200;
+  MISSING_REGISTRATIONS = 201;
+  UNAUTHORIZED_REGISTRATION = 202;
+  MESSAGE_RECEIVED_INTERNAL_ERROR = 203;
+  MISMATCH_SENDER_ID = 204;
+  QUOTA_EXCEEDED = 205;
+  INVALID_REGISTRATION = 206;
+  INVALID_PACKAGE_NAME = 207;
+  INVALID_APNS_CREDENTIAL = 208;
+  INVALID_PARAMETERS = 209;
+  PAYLOAD_TOO_LARGE = 210;
+  AUTHENTICATION_ERROR = 211;
+  INVALID_TTL = 212;
 
-    // Delivered: 300-399
-    DELIVERED = 300;
-    // Device reported DISPLAYED over the relay (settles the message like DELIVERED)
-    RELAY_DISPLAYED = 301;
-    // Device reported DISMISSED over the relay
-    RELAY_DISMISSED = 302;
+  // Delivered: 300-399
+  DELIVERED = 300;
+  // Device reported DISPLAYED over the relay (settles the message like DELIVERED)
+  RELAY_DISPLAYED = 301;
+  // Device reported DISMISSED over the relay
+  RELAY_DISMISSED = 302;
 
-    // Delivery failures: 400-499
-    DELIVERY_FAILED = 400;
+  // Delivery failures: 400-499
+  DELIVERY_FAILED = 400;
 
-    // Relay: 500-599
-    RELAY_ACK_TIMEOUT = 500;
-    RELAY_NOT_CONNECTED = 501;
-    FALLBACK_SENT = 502;
+  // Relay: 500-599
+  RELAY_ACK_TIMEOUT = 500;
+  RELAY_NOT_CONNECTED = 501;
+  FALLBACK_SENT = 502;
+
+  // E2EE: 700-799
+  E2EE_DECRYPT_FAILED = 700;
+  E2EE_SKIPPED_NO_KEY = 701;
+}
+
+// -----------------------------------------------------------------------------
+// Events
+// -----------------------------------------------------------------------------
+
+message PushEvent {
+  string project_id = 1; // UUID
+  string app_id = 2; // ULID
+  optional string user_id = 3; // Recipient identity for user-targeted events
+  string message_id = 4; // ConvAPI / dispatch message ID
+  optional string tracing_id = 5; // W3C trace ID (32-hex) / correlation trace
+  PushTrigger trigger = 6;
+  optional PushPlatform platform = 7;
+  PushEventType event_type = 8;
+  uint32 count = 9;
+  optional string subscriber_id = 10;
+  optional string group_name = 11;
+  google.protobuf.Timestamp created_at = 12;
+}
+
+// -----------------------------------------------------------------------------
+// Summaries
+// -----------------------------------------------------------------------------
+
+message PushStats {
+  uint64 dispatched = 1;
+  uint64 dispatch_failed = 2;
+  uint64 delivered = 3;
+  uint64 delivery_failed = 4;
+  uint64 relay_ack_timeout = 5;
+  uint64 relay_not_connected = 6;
+  uint64 fallback_sent = 7;
+}
+
+message PlatformPushStats {
+  optional PushPlatform platform = 1;
+  PushStats stats = 2;
+}
+
+message AppPushStats {
+  string app_id = 1;
+  PushStats stats = 2;
+  repeated PlatformPushStats platforms = 3;
+}
+
+message GetProjectSummaryRequest {
+  string project_id = 1;
+  google.protobuf.Timestamp start_time = 2;
+  google.protobuf.Timestamp end_time = 3;
+}
+
+message GetProjectSummaryResponse {
+  string project_id = 1;
+  PushStats total_stats = 2;
+  repeated AppPushStats apps = 3;
+}
+
+message GetAppSummaryRequest {
+  string project_id = 1;
+  string app_id = 2;
+  google.protobuf.Timestamp start_time = 3;
+  google.protobuf.Timestamp end_time = 4;
+}
+
+message GetAppSummaryResponse {
+  string app_id = 1;
+  PushStats stats = 2;
+  repeated PlatformPushStats platforms = 3;
+}
+
+// -----------------------------------------------------------------------------
+// Event Queries (Sinch Pagination Standard)
+// -----------------------------------------------------------------------------
+
+message ListAppEventsRequest {
+  string project_id = 1;
+  string app_id = 2;
+  optional string user_id = 3;
+  optional PushPlatform platform = 4;
+  optional PushTrigger trigger = 5;
+  google.protobuf.Timestamp start_time = 6;
+  google.protobuf.Timestamp end_time = 7;
+  optional int32 page_size = 8;
+  optional string page_token = 9;
+  optional string subscriber_id = 10;
+  optional string group_name = 11;
+  optional PushEventType event_type = 12;
+}
+
+message ListAppEventsResponse {
+  repeated PushEvent events = 1;
+  optional string next_page_token = 2;
+}
+
+message ListMessageEventsRequest {
+  string project_id = 1;
+  string message_id = 2;
+  optional int32 page_size = 3;
+  optional string page_token = 4;
+}
+
+message ListMessageEventsResponse {
+  repeated PushEvent events = 1;
+  optional string next_page_token = 2;
+}
+
+message ListTraceEventsRequest {
+  string project_id = 1;
+  string tracing_id = 2;
+  optional int32 page_size = 3;
+  optional string page_token = 4;
+}
+
+message ListTraceEventsResponse {
+  repeated PushEvent events = 1;
+  optional string next_page_token = 2;
 }

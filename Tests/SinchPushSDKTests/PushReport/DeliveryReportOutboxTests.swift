@@ -1,4 +1,5 @@
 import XCTest
+import SinchPushSDKNotificationExtension
 
 @testable import SinchPushSDK
 
@@ -101,28 +102,33 @@ final class DeliveryReportOutboxTests: XCTestCase {
         XCTAssertEqual(DeliveryReportOutbox(store: store).count, 0)
     }
 
-    func testTheUserDefaultsStoreRoundTripsUnderItsOwnKey() throws {
+    func testMigratesTheLegacyDefaultsQueueIntoTheAtomicFile() throws {
         let suite = "com.sinch.tests.deliveryReports.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { defaults.removePersistentDomain(forName: suite) }
-        let first = UserDefaultsDeliveryReportStore(defaults: defaults)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let container = ReportContainer(directory: directory)
+        let legacy = [deliveryReport("m-1"), deliveryReport("m-2", subscriber: "s-2")]
+        defaults.set(try JSONEncoder().encode(legacy), forKey: "com.sinch.push.deliveryReports.outbox")
+        let first = DeliveryReportOutbox(store: FileDeliveryReportStore(container: container, defaults: defaults))
 
-        first.saveDeliveryReports([deliveryReport("m-1"), deliveryReport("m-2", subscriber: "s-2")])
+        XCTAssertTrue(first.bindOwner("original", acceptsLegacyQueue: true))
 
-        XCTAssertEqual(UserDefaultsDeliveryReportStore(defaults: defaults).loadDeliveryReports().map(\.messageID),
-                       ["m-1", "m-2"])
-        XCTAssertNotNil(defaults.data(forKey: "com.sinch.push.deliveryReports.outbox"))
-        XCTAssertEqual(defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("com.sinch.push") },
-                       ["com.sinch.push.deliveryReports.outbox"])
+        let reloaded = FileDeliveryReportStore(container: container, defaults: defaults)
+        XCTAssertEqual(reloaded.loadDeliveryReports(), legacy)
+        XCTAssertNil(defaults.data(forKey: "com.sinch.push.deliveryReports.outbox"))
+        XCTAssertEqual(reloaded.loadSnapshot()?.owner, "original")
     }
 
-    func testAnUnreadableStoredValueIsAnEmptyOutbox() throws {
-        let suite = "com.sinch.tests.deliveryReports.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set(Data("not json".utf8), forKey: "com.sinch.push.deliveryReports.outbox")
+    func testUnrelatedDeliveredReportsNeverShareAFailureBatch() {
+        outbox.enqueueFailure(messageID: "bad", subscriberID: "s", enqueuedAtMs: 10, deliveryAccepted: true)
+        outbox.enqueue(messageID: "healthy", subscriberID: "s", enqueuedAtMs: 11)
 
-        XCTAssertEqual(UserDefaultsDeliveryReportStore(defaults: defaults).loadDeliveryReports(), [])
+        let first = outbox.nextBatch(nowMs: 11, limit: 50)
+        XCTAssertEqual(first.map(\.eventKind), [.e2eeDecryptFailed])
+        outbox.remove(first, includingDependentFailures: true)
+        XCTAssertEqual(outbox.nextBatch(nowMs: 11, limit: 50).map(\.messageID), ["healthy"])
     }
 
     func testConcurrentEnqueuesKeepEachDeliveryOnce() {

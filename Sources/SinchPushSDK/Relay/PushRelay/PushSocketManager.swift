@@ -25,6 +25,7 @@ final class PushSocketManager {
         var makeLifecycle: @MainActor (SocketClient) -> AppLifecycleObserving
         var isApplicationInBackground: @MainActor () -> Bool
         var installationId: @Sendable () -> String?
+        var e2ee: E2eeRuntime? = nil
     }
 
     let stateSubject: CurrentValueSubject<SinchPushSocketState, Never>
@@ -44,7 +45,7 @@ final class PushSocketManager {
 
     private let dependencies: Dependencies
     private let settings: RelaySettings
-    private let presenter: NotificationPresenting
+    private let showInApp: @MainActor @Sendable ([String: String]) -> Bool
     private var lifecycle: AppLifecycleObserving?
     private var authDataSource: AuthDataSource?
     private var appConfig: SinchSDKConfig.AppConfig?
@@ -71,11 +72,11 @@ final class PushSocketManager {
         self.settings = settings
         self.registry = dependencies.registry
         self.sessionOwner = dependencies.sessionOwner.loadOwner()
-        self.presenter = InAppRoutingNotificationPresenter(inner: dependencies.presenter, showInApp: showInApp)
+        self.showInApp = showInApp
         self.stateSubject = CurrentValueSubject(
             SinchPushSocketState(status: .idle, relayEnabled: false,
                                  disabledReason: "relay not started (setIdentity has not succeeded yet)"))
-        self.client = PushSocketManager.makeClient(dependencies, presenter: presenter, configuration: nil)
+        self.client = PushSocketManager.makeClient(dependencies, presenter: dependencies.presenter, configuration: nil)
         install(callbacks: client, generation: clientGeneration)
     }
 
@@ -93,7 +94,8 @@ final class PushSocketManager {
             logger: dependencies.logger,
             deviceInfo: dependencies.deviceInfo,
             deliveredNotifications: dependencies.deliveredNotifications,
-            seenRegistry: dependencies.registry)
+            seenRegistry: dependencies.registry,
+            e2ee: dependencies.e2ee)
     }
 
     /// Callbacks arrive on the core's scheduler and hop to the main queue, which preserves their order.
@@ -146,8 +148,13 @@ final class PushSocketManager {
         clientGeneration += 1
         client.clearPendingMessages()
         client.retire()
+        let generation = clientGeneration
+        let presenter = InAppRoutingNotificationPresenter(inner: dependencies.presenter, showInApp: showInApp) { [weak self] in
+            guard let self else { return false }
+            return generation == self.clientGeneration && self.socketConfiguration != nil
+        }
         client = PushSocketManager.makeClient(dependencies, presenter: presenter, configuration: configuration)
-        install(callbacks: client, generation: clientGeneration)
+        install(callbacks: client, generation: generation)
     }
 
     // MARK: - Identity lifecycle
@@ -311,6 +318,11 @@ final class PushSocketManager {
             return
         }
         client.report(messageId: messageId, status: status.socketStatus)
+    }
+
+    /// Records a dismissal of an APNs copy, which does not send a relay status.
+    func invalidateNotificationReplacement(messageId: String) {
+        client.invalidateNotificationReplacement(messageId: messageId)
     }
 
     /// Cached after the first successful read. An unreadable id is requested again.

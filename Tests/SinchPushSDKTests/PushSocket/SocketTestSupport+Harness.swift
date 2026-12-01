@@ -117,7 +117,9 @@ func makeHarness(
     delivered: DeliveredNotificationLookup = NoDeliveredNotifications(),
     registry: SeenMessageRegistry? = nil,
     onMessage: (@Sendable (SocketMessageEvent) -> Void)? = nil,
-    start: Bool = true
+    start: Bool = true,
+    e2ee: E2eeRuntime? = nil,
+    consumeOtpHint: (@Sendable (SocketMessageEvent) -> Bool)? = nil
 ) -> SocketHarness {
     let scheduler = ManualScheduler()
     let factory = FakeSocketTransportFactory()
@@ -140,12 +142,14 @@ func makeHarness(
         deviceInfo: deviceInfo,
         deliveredNotifications: delivered,
         seenRegistry: registry,
+        e2ee: e2ee,
         callbacks: SocketClient.Callbacks(
             onState: { recorder.record($0) },
             onMessage: {
                 recorder.record($0)
                 onMessage?($0)
             },
+            consumeOtpHint: consumeOtpHint,
             // `onLog` is not mirrored into `logger`: the client already writes to both sinks.
             onAuthRequired: { recorder.recordAuthRequired() }))
     if start { client.start() }

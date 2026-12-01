@@ -47,6 +47,42 @@ enum PushPresentationDecision: Equatable {
     case suppress
 }
 
+/// The ids the app's own APNs path marked first, kept across launches (H19). The decider's in-memory set forgets them with
+/// the process; the foreground sweep of the mode without an extension looks at pushes an earlier process saw (a background
+/// wake, a failed fetch), and must not take its own mark for another channel's copy. Bounded, oldest first, in `UserDefaults`.
+final class AppApnsMarks: @unchecked Sendable {
+    /// The seen registry's capacity, never less (R1): an id the registry still remembers must still have its mark, or an old
+    /// fallback would be taken for another channel's copy and removed by the sweep.
+    static let capacity = SeenSet.capacity
+    private static let key = "com.sinch.push.apnsMarkedIds"
+
+    private let defaults: UserDefaults
+    private let lock = NSLock()
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func insert(_ id: String) {
+        guard !id.isEmpty else { return }
+        lock.withLock {
+            var ids = defaults.stringArray(forKey: Self.key) ?? []
+            guard !ids.contains(id) else { return }
+            ids.append(id)
+            if ids.count > Self.capacity { ids.removeFirst(ids.count - Self.capacity) }
+            defaults.set(ids, forKey: Self.key)
+        }
+    }
+
+    func contains(_ id: String) -> Bool {
+        lock.withLock { (defaults.stringArray(forKey: Self.key) ?? []).contains(id) }
+    }
+
+    func removeAll() {
+        lock.withLock { defaults.removeObject(forKey: Self.key) }
+    }
+}
+
 /// The `willPresent` and `didReceiveRemoteNotification` rules over the shared registry.
 ///
 /// iOS gives no order between the two paths for a foreground content-available push,
@@ -56,40 +92,53 @@ enum PushPresentationDecision: Equatable {
 final class PushPresentationDecider: Sendable {
     /// Ids first marked by the APNs path, bounded by ``SeenSet``.
     private let apnsMarked = OSAllocatedUnfairLock(initialState: SeenSet())
+    /// The same marks across launches, when the host keeps them (the sweep of the mode without an extension asks for them).
+    private let persistedMarks: AppApnsMarks?
     let registry: SeenMessageRegistry
     /// Told about the first APNs delivery of a message no other channel delivered before.
     private let deliveryReporter: DeliveryReporting?
 
-    init(registry: SeenMessageRegistry, deliveryReporter: DeliveryReporting? = nil) {
+    init(registry: SeenMessageRegistry, deliveryReporter: DeliveryReporting? = nil, persistedMarks: AppApnsMarks? = nil) {
         self.registry = registry
         self.deliveryReporter = deliveryReporter
+        self.persistedMarks = persistedMarks
     }
 
     /// Whether an APNs notification is presented or is a copy another channel delivered.
     /// No id means `.present`. The caller must exclude socket-originated notifications first.
+    ///
+    /// - Parameter countsMarksOfEarlierLaunches: A mark the app's APNs path made in an earlier process is the app's own too
+    ///   (R1 of H19: a sweep after a relaunch). `false` keeps the rule of the live paths: an id from an earlier process is
+    ///   a copy, which only the registry remembers.
     func decide(
-        userInfo: [AnyHashable: Any], requestIdentifier: String?
+        userInfo: [AnyHashable: Any], requestIdentifier: String?, countsMarksOfEarlierLaunches: Bool = false
     ) -> PushPresentationDecision {
         guard
             let id = PushMessageIdentity.messageId(
                 userInfo: userInfo, requestIdentifier: requestIdentifier)
         else { return .present }
-        let (isNew, isCopy) = check(id)
+        let (isNew, isCopy) = check(id, countsMarksOfEarlierLaunches: countsMarksOfEarlierLaunches)
         if isNew { reportDelivery(userInfo: userInfo) }
         return isCopy ? .suppress : .present
     }
 
     /// Checks and marks the id in the registry.
     func isCopyFromOtherChannel(_ id: String) -> Bool {
-        check(id).isCopy
+        check(id, countsMarksOfEarlierLaunches: false).isCopy
     }
 
-    private func check(_ id: String) -> (isNew: Bool, isCopy: Bool) {
-        if registry.markSeen(id) {
-            _ = apnsMarked.withLock { $0.insert(id) }
-            return (true, false)
+    private func check(_ id: String, countsMarksOfEarlierLaunches: Bool) -> (isNew: Bool, isCopy: Bool) {
+        apnsMarked.withLock { marked in
+            if registry.markSeen(id) {
+                _ = marked.insert(id)
+                persistedMarks?.insert(id)
+                return (true, false)
+            }
+            // The extension's mark belongs to this APNs delivery. The relay still treats it as a dedupe hit.
+            let isOwnPush = marked.contains(id) || registry.channel(of: id) == .apns
+                || (countsMarksOfEarlierLaunches && persistedMarks?.contains(id) == true)
+            return (false, !isOwnPush)
         }
-        return (false, !apnsMarked.withLock { $0.contains(id) })
     }
 
     /// Reports the delivery of a push that names both its message and its subscriber.

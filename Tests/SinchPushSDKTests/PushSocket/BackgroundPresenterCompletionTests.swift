@@ -23,7 +23,8 @@ final class BackgroundPresenterCompletionTests: XCTestCase {
         var completions: [@Sendable (Bool) -> Void] { lock.withLock { _completions } }
 
         func post(
-            _ message: SocketMessageEvent, alerting: Bool, completion: @escaping @Sendable (Bool) -> Void
+            _ message: SocketMessageEvent, alerting: Bool, scope: SocketPresentationScope,
+            completion: @escaping @Sendable (Bool) -> Void
         ) {
             lock.withLock { _completions.append(completion) }
             posted.fulfill()

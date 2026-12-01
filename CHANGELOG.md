@@ -3,6 +3,16 @@
 Changes that affect host developers. Pushed to the public repository
 ([sinch-push-ios-sdk](https://github.com/sinchlabs/sinch-push-ios-sdk)) at release time.
 
+## 1.3.0
+
+- Adds opt-in encrypted push support on iOS 17 and later, with decryption in the
+  notification extension or the app and support for foreground relay delivery.
+- Adds `SinchPushSDK.shared.e2ee` for device key status and open events.
+- Keeps iOS 16 support for regular push, OTP and delivery reports. Both CocoaPods
+  are released at 1.3.0.
+- Encrypted delivery requires the server rollout, app sealing configuration and
+  a Push endpoint that supports sealed-message fetch over gRPC-Web.
+
 ## 1.2.0
 
 - Adds OTP verification in the app target through APNs and the foreground relay.

@@ -25,8 +25,12 @@ An extension with `mutable-content: 1` runs for **every visible push, also after
 is shown. The SDK uses that moment to hand a `DELIVERED` report to a background `URLSession`, which uploads it even if
 the extension is suspended or killed a second later.
 
-The extension is optional. Without it everything still works, and deliveries are reported as described in
-[PushRelay.md](PushRelay.md). Adding it only closes the gap above.
+The extension is optional. Without it, delivery reporting follows the app path described in
+[PushRelay.md](PushRelay.md).
+
+On iOS 17 and later, an app that enables encrypted pushes can also use the extension to open sealed
+content before iOS displays it. Configure the [encrypted push session](../README.md#encrypted-pushes)
+and forward the system expiry callback. Keep the report-only path for iOS 16.
 
 ## Prerequisites
 
@@ -44,10 +48,8 @@ The extension is optional. Without it everything still works, and deliveries are
    `<app bundle id>.NotificationService`, for example `com.example.app.NotificationService`.
 2. **Add the SDK product to the extension target only.** Select the extension target ▸ *General* ▸ *Frameworks and
    Libraries* ▸ **+** ▸ choose `SinchPushSDKNotificationExtension` from the SinchPushSDK package. With CocoaPods,
-   add `pod 'SinchPushSDKNotificationExtension'` to the extension target in the Podfile instead. It has no
-   dependencies other than Foundation and UserNotifications (no UIKit, no SwiftProtobuf), which keeps the
-   extension small. Do **not** add `SinchPushSDK` itself to the extension: it is large and the extension's memory limit
-   is low. The app target keeps `SinchPushSDK`, which already contains the shared code.
+   add `pod 'SinchPushSDKNotificationExtension'` to the extension target in the Podfile. The extension relies on
+   system frameworks, including CryptoKit for encrypted pushes. Keep `SinchPushSDK` in the app target.
 3. **Add the App Groups capability** to the extension target (*Signing & Capabilities* ▸ **+ Capability** ▸ *App
    Groups*) and tick the same group as the app. This adds `NotificationService.entitlements`:
 
@@ -277,12 +279,11 @@ only the next time the app runs, and the reports are held back from the normal f
 
 ## Memory and time limits
 
-- An extension has roughly **24 MB** of memory on recent iOS versions, and is killed when it goes over. The
-  `SinchPushSDKNotificationExtension` product is a few hundred lines on top of Foundation; adding the main `SinchPushSDK`
-  (UIKit, the relay, the in-app UI, SwiftProtobuf) to the extension would risk the limit. Do not.
-- The extension has about **30 seconds**. `didReceive` returns in milliseconds. It never waits for the network.
-- iOS keeps the extension process alive between pushes for a while. The SDK holds no session across pushes: each upload
-  has its own session, released as soon as the upload is started.
+- An extension has roughly **24 MB** of memory on recent iOS versions. Use the dedicated
+  `SinchPushSDKNotificationExtension` product to avoid loading the app SDK into that process.
+- The extension has about **30 seconds**. The report-only call hands the upload to the background session and returns.
+  An encrypted push session can fetch sealed content asynchronously and returns the fallback if its deadline expires.
+- iOS keeps the extension process alive between pushes for a while. Each upload and encrypted push has its own session.
 - The files shared with the app are guarded by file locks. The SDK takes them without blocking (a short, bounded retry,
   then it goes on): a process that is suspended while it holds a lock on a file in the shared container is killed by
   the system (`0xdead10cc`).

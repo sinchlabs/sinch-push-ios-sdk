@@ -58,8 +58,7 @@ final class PushAPIDeliveryReportSender: DeliveryReportSending, @unchecked Senda
                 Sinch_Push_Sdk_V1beta1_ReportedEvent.with {
                     $0.messageID = event.messageID
                     $0.subscriberID = event.subscriberID
-                    // The server refuses a batch that carries anything but DELIVERED.
-                    $0.eventType = .delivered
+                    $0.eventType = event.eventKind == .e2eeDecryptFailed ? .e2EeDecryptFailed : .delivered
                 }
             }
         }
@@ -151,12 +150,13 @@ final class DeliveryReporter: DeliveryReporting, @unchecked Sendable {
         var sentDeliveries: (@Sendable ([ReportedDelivery]) -> Set<ReportedDelivery>)? = nil
         /// Takes the deliveries the notification service extension could not upload. `nil` means none.
         var pendingDeliveries: (@Sendable () -> [PendingDelivery])? = nil
+        var recordSentDeliveries: (@Sendable ([ReportedDelivery]) -> Void)? = nil
         /// Whether an access token is expired, or about to be: a background upload carries it without a retry.
         var isAccessTokenExpired: @Sendable (String) -> Bool = { AccessTokenExpiry.isExpired($0, leeway: 60) }
     }
 
     /// What a batch's outcome is.
-    private enum BatchOutcome {
+    private enum BatchOutcome: Equatable {
         /// The server accepted the batch; it leaves the outbox.
         case accepted
         /// The server refused the batch for good; it leaves the outbox.
@@ -221,10 +221,29 @@ final class DeliveryReporter: DeliveryReporting, @unchecked Sendable {
         flush()
     }
 
+    @discardableResult
+    func reportE2eeFailure(messageID: String, subscriberID: String, owner: String? = nil) -> Bool {
+        let delivery = ReportedDelivery(messageID: messageID, subscriberID: subscriberID)
+        let queued = outbox.enqueueFailure(messageID: messageID, subscriberID: subscriberID,
+                                           enqueuedAtMs: dependencies.scheduler.nowMs(),
+                                           deliveryAccepted: isSentByUpload(delivery), owner: owner)
+        if queued { flush() }
+        return queued
+    }
+
+    var hasPendingE2eeFailures: Bool { outbox.hasPendingE2eeFailures }
+
+    func isDeliveryAccounted(messageID: String, subscriberID: String) -> Bool {
+        isSentByUpload(ReportedDelivery(messageID: messageID, subscriberID: subscriberID))
+            || outbox.containsDelivery(messageID: messageID, subscriberID: subscriberID)
+    }
+
     /// Whether a background upload reported the delivery already.
     private func isSentByUpload(_ delivery: ReportedDelivery) -> Bool {
         dependencies.sentDeliveries?([delivery]).isEmpty == false
     }
+
+    var acceptsPendingDelivery: @Sendable (PendingDelivery) -> Bool = { _ in true }
 
     /// Queues the deliveries the notification service extension could not upload, so the app reports them. The ones
     /// a background upload reported meanwhile are dropped, and so are the ones older than the outbox's time to live.
@@ -234,7 +253,7 @@ final class DeliveryReporter: DeliveryReporting, @unchecked Sendable {
         guard !dependencies.isNotificationServiceExtension(),
               let pending = dependencies.pendingDeliveries?(), !pending.isEmpty else { return }
         let nowMs = dependencies.scheduler.nowMs()
-        for entry in pending {
+        for entry in pending where acceptsPendingDelivery(entry) {
             let failedAtMs = min(Int64(entry.failedAt.timeIntervalSince1970 * 1000), nowMs)
             let delivery = ReportedDelivery(messageID: entry.messageId, subscriberID: entry.subscriberId)
             guard nowMs - failedAtMs <= DeliveryReportOutbox.ttlMs, !isSentByUpload(delivery) else { continue }
@@ -244,14 +263,26 @@ final class DeliveryReporter: DeliveryReporting, @unchecked Sendable {
 
     // MARK: - Session
 
+    var onSessionReady: (@Sendable () -> Void)?
+
     /// Gives the reporter the identity the deliveries are reported for.
-    func setSession(authDataSource: AuthDataSource, client: PushAPIClient?, reportBaseURL: URL? = nil) {
+    func setSession(authDataSource: AuthDataSource, client: PushAPIClient?, reportBaseURL: URL? = nil,
+                    owner: String? = nil, acceptsLegacyQueue: Bool = true,
+                    onQueueBound: (@Sendable (Bool) -> Void)? = nil) {
         dependencies.scheduler.perform { [self] in
-            guard let client else {
-                session = nil
+            generation += 1
+            retryTask?.cancel()
+            retryTask = nil
+            session = nil
+            if let owner, !outbox.bindOwner(owner, acceptsLegacyQueue: acceptsLegacyQueue) {
+                onQueueBound?(false)
                 return
             }
-            session = Session(authDataSource: authDataSource, client: client, reportBaseURL: reportBaseURL)
+            if let client {
+                session = Session(authDataSource: authDataSource, client: client, reportBaseURL: reportBaseURL)
+                onSessionReady?()
+            }
+            onQueueBound?(true)
         }
     }
 
@@ -316,7 +347,7 @@ final class DeliveryReporter: DeliveryReporting, @unchecked Sendable {
             await onScheduler { [self] in
                 guard let session, canSend(session), let baseURL = session.reportBaseURL,
                       let token = try? session.authDataSource.currentAccessToken() else { return nil }
-                return (session, generation, token, baseURL, hasWork: !nextUnsentBatch().isEmpty)
+                return (session, generation, token, baseURL, hasWork: !outbox.isEmpty)
             }
         guard let start else { return false }
         guard start.hasWork else { return true }
@@ -333,9 +364,9 @@ final class DeliveryReporter: DeliveryReporting, @unchecked Sendable {
             let nowMs = dependencies.scheduler.nowMs()
             // Bounded by the outbox's capacity; a batch the uploader refuses ends the loop.
             for _ in 0..<(DeliveryReportOutbox.capacity / Self.batchSize + 1) {
-                let batch = nextUnsentBatch()
-                guard !batch.isEmpty else { return true }
-                outbox.markInFlight(batch, untilMs: nowMs + Self.uploadInFlightDurationMs)
+                let batch = nextUnsentBatch(deliveriesOnly: true)
+                guard !batch.isEmpty else { return nextUnsentBatch().isEmpty }
+                guard outbox.markInFlight(batch, untilMs: nowMs + Self.uploadInFlightDurationMs) else { return false }
                 let deliveries = batch.map { ReportedDelivery(messageID: $0.messageID, subscriberID: $0.subscriberID) }
                 guard uploader.upload(deliveries, accessToken: accessToken, baseURL: start.baseURL) else {
                     outbox.clearInFlight(batch)
@@ -382,18 +413,19 @@ final class DeliveryReporter: DeliveryReporting, @unchecked Sendable {
 
     /// The next batch to send, without the deliveries a background upload has reported already. Those are dropped.
     /// Only call it on the scheduler's queue.
-    private func nextUnsentBatch() -> [DeliveryReport] {
+    private func nextUnsentBatch(deliveriesOnly: Bool = false) -> [DeliveryReport] {
         while true {
-            let batch = outbox.nextBatch(nowMs: dependencies.scheduler.nowMs(), limit: Self.batchSize)
-            guard let sentDeliveries = dependencies.sentDeliveries, !batch.isEmpty else { return batch }
-            let sent = sentDeliveries(batch.map { ReportedDelivery(messageID: $0.messageID, subscriberID: $0.subscriberID) })
-            let reported = batch.filter {
+            let batch = outbox.nextBatch(nowMs: dependencies.scheduler.nowMs(), limit: Self.batchSize,
+                                         deliveriesOnly: deliveriesOnly)
+            guard let sentDeliveries = dependencies.sentDeliveries else { return batch }
+            let deliveries = batch.filter { $0.eventKind == .delivered }
+            guard !deliveries.isEmpty else { return batch }
+            let sent = sentDeliveries(deliveries.map { ReportedDelivery(messageID: $0.messageID, subscriberID: $0.subscriberID) })
+            let reported = deliveries.filter {
                 sent.contains(ReportedDelivery(messageID: $0.messageID, subscriberID: $0.subscriberID))
             }
             guard !reported.isEmpty else { return batch }
-            outbox.remove(reported)
-            let unsent = batch.filter { report in !reported.contains { $0.isSameDelivery(as: report) } }
-            if !unsent.isEmpty { return unsent }
+            guard outbox.remove(reported) else { return [] }
         }
     }
 
@@ -530,12 +562,18 @@ final class DeliveryReporter: DeliveryReporting, @unchecked Sendable {
                 return self.nextUnsentBatch()
             }
             guard !batch.isEmpty else { return false }
-            switch await send(batch, session: session, sender: sender, callTimeout: callTimeout) {
+            let outcome = await send(batch, session: session, sender: sender, callTimeout: callTimeout)
+            switch outcome {
             case .accepted, .refused:
                 let current = await onScheduler {
                     guard self.generation == generation else { return false }
-                    self.outbox.remove(batch)
-                    return true
+                    if outcome == .accepted {
+                        let delivered = batch.filter { $0.eventKind == .delivered }.map {
+                            ReportedDelivery(messageID: $0.messageID, subscriberID: $0.subscriberID)
+                        }
+                        self.dependencies.recordSentDeliveries?(delivered)
+                    }
+                    return self.outbox.remove(batch, includingDependentFailures: outcome == .refused)
                 }
                 guard current else { return false }
             case .keep:
@@ -623,7 +661,7 @@ final class DeliveryReporter: DeliveryReporting, @unchecked Sendable {
 /// Runs `work` and returns its result, or `timeoutValue` when `deadline` comes first. Unlike a task group it does not
 /// wait for work that ignores cancellation, so the caller is back by `deadline`. With `cancelsWork` the work is
 /// cancelled when the deadline wins.
-private func race<Value: Sendable>(until deadline: ContinuousClock.Instant,
+func race<Value: Sendable>(until deadline: ContinuousClock.Instant,
                                    timeoutValue: Value,
                                    cancelsWork: Bool = true,
                                    _ work: @escaping @Sendable () async -> Value) async -> Value {
@@ -689,7 +727,10 @@ extension DeliveryReporter.Dependencies {
             notificationCenter: .default,
             uploader: liveUploader(uploaders),
             sentDeliveries: liveSentDeliveries(uploaders),
-            pendingDeliveries: livePendingDeliveries(uploaders))
+            pendingDeliveries: livePendingDeliveries(uploaders),
+            recordSentDeliveries: uploaders.map { uploaders in
+                { @Sendable deliveries in SentReportMarkerStore(container: uploaders.container).record(deliveries) }
+            })
     }
 
     private static func liveUploader(_ uploaders: ReportUploaders?) -> (@Sendable () -> DeliveryReportUploading?)? {

@@ -10,10 +10,15 @@
 
 // Trimmed copy of DevApp/proto/sinch/push/sdk/v1beta1/sdk.proto (Sinch push SDK v1beta1).
 //
-// Includes the standalone SDK's push and OTP messages and keeps the previously generated message types.
+// Includes the standalone SDK's push, OTP and E2EE messages and keeps the previously generated message types.
 //
 // Upstream: DevApp/proto/sinch/push/sdk/v1beta1/sdk.proto
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
+import Foundation
+#endif
 import SwiftProtobuf
 
 // If the compiler emits an error on this type, it is because this file
@@ -167,6 +172,17 @@ nonisolated struct Sinch_Push_Sdk_V1beta1_SubscribeRequest: Sendable {
   /// Clears the value of `backgroundService`. Subsequent reads from it will return its default value.
   mutating func clearBackgroundService() {self._backgroundService = nil}
 
+  /// Field 11 is reserved elsewhere for attestation.
+  /// Absent leaves the server's keys intact. Present with an empty public_key withdraws them.
+  var encryptionKey: Sinch_Push_Sdk_V1beta1_DeviceEncryptionKey {
+    get {_encryptionKey ?? Sinch_Push_Sdk_V1beta1_DeviceEncryptionKey()}
+    set {_encryptionKey = newValue}
+  }
+  /// Returns true if `encryptionKey` has been explicitly set.
+  var hasEncryptionKey: Bool {self._encryptionKey != nil}
+  /// Clears the value of `encryptionKey`. Subsequent reads from it will return its default value.
+  mutating func clearEncryptionKey() {self._encryptionKey = nil}
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -181,6 +197,51 @@ nonisolated struct Sinch_Push_Sdk_V1beta1_SubscribeRequest: Sendable {
   fileprivate var _sdkVersion: String? = nil
   fileprivate var _bundleID: String? = nil
   fileprivate var _backgroundService: Sinch_Push_V1beta1_Resources_BackgroundServiceState? = nil
+  fileprivate var _encryptionKey: Sinch_Push_Sdk_V1beta1_DeviceEncryptionKey? = nil
+}
+
+nonisolated struct Sinch_Push_Sdk_V1beta1_DeviceEncryptionKey: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// 32 raw X25519 bytes, little-endian. Empty withdraws the keys for this installation.
+  var publicKey: Data = Data()
+
+  /// Base64url without padding of SHA-256(public_key)[0:8].
+  var keyID: String = String()
+
+  var createdAtUnixSeconds: Int64 = 0
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sinch_Push_Sdk_V1beta1_GetSealedMessageRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var fetchToken: String = String()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sinch_Push_Sdk_V1beta1_GetSealedMessageResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var envelope: Data = Data()
+
+  var expiresAtUnixSeconds: Int64 = 0
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
 }
 
 nonisolated struct Sinch_Push_Sdk_V1beta1_SubscribeResponse: Sendable {
@@ -645,7 +706,7 @@ nonisolated extension Sinch_Push_Sdk_V1beta1_OtpMode: SwiftProtobuf._ProtoNamePr
 
 nonisolated extension Sinch_Push_Sdk_V1beta1_SubscribeRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".SubscribeRequest"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}config\0\u{1}token\0\u{3}config_id\0\u{3}device_token\0\u{3}installation_id\0\u{1}platform\0\u{3}os_version\0\u{3}sdk_version\0\u{3}bundle_id\0\u{3}background_service\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}config\0\u{1}token\0\u{3}config_id\0\u{3}device_token\0\u{3}installation_id\0\u{1}platform\0\u{3}os_version\0\u{3}sdk_version\0\u{3}bundle_id\0\u{3}background_service\0\u{4}\u{2}encryption_key\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -663,6 +724,7 @@ nonisolated extension Sinch_Push_Sdk_V1beta1_SubscribeRequest: SwiftProtobuf.Mes
       case 8: try { try decoder.decodeSingularStringField(value: &self._sdkVersion) }()
       case 9: try { try decoder.decodeSingularStringField(value: &self._bundleID) }()
       case 10: try { try decoder.decodeSingularEnumField(value: &self._backgroundService) }()
+      case 12: try { try decoder.decodeSingularMessageField(value: &self._encryptionKey) }()
       default: break
       }
     }
@@ -703,6 +765,9 @@ nonisolated extension Sinch_Push_Sdk_V1beta1_SubscribeRequest: SwiftProtobuf.Mes
     try { if let v = self._backgroundService {
       try visitor.visitSingularEnumField(value: v, fieldNumber: 10)
     } }()
+    try { if let v = self._encryptionKey {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 12)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -717,6 +782,112 @@ nonisolated extension Sinch_Push_Sdk_V1beta1_SubscribeRequest: SwiftProtobuf.Mes
     if lhs._sdkVersion != rhs._sdkVersion {return false}
     if lhs._bundleID != rhs._bundleID {return false}
     if lhs._backgroundService != rhs._backgroundService {return false}
+    if lhs._encryptionKey != rhs._encryptionKey {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_DeviceEncryptionKey: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".DeviceEncryptionKey"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}public_key\0\u{3}key_id\0\u{3}created_at_unix_seconds\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.publicKey) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.keyID) }()
+      case 3: try { try decoder.decodeSingularInt64Field(value: &self.createdAtUnixSeconds) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.publicKey.isEmpty {
+      try visitor.visitSingularBytesField(value: self.publicKey, fieldNumber: 1)
+    }
+    if !self.keyID.isEmpty {
+      try visitor.visitSingularStringField(value: self.keyID, fieldNumber: 2)
+    }
+    if self.createdAtUnixSeconds != 0 {
+      try visitor.visitSingularInt64Field(value: self.createdAtUnixSeconds, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sinch_Push_Sdk_V1beta1_DeviceEncryptionKey, rhs: Sinch_Push_Sdk_V1beta1_DeviceEncryptionKey) -> Bool {
+    if lhs.publicKey != rhs.publicKey {return false}
+    if lhs.keyID != rhs.keyID {return false}
+    if lhs.createdAtUnixSeconds != rhs.createdAtUnixSeconds {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_GetSealedMessageRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".GetSealedMessageRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}fetch_token\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.fetchToken) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.fetchToken.isEmpty {
+      try visitor.visitSingularStringField(value: self.fetchToken, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sinch_Push_Sdk_V1beta1_GetSealedMessageRequest, rhs: Sinch_Push_Sdk_V1beta1_GetSealedMessageRequest) -> Bool {
+    if lhs.fetchToken != rhs.fetchToken {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sinch_Push_Sdk_V1beta1_GetSealedMessageResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".GetSealedMessageResponse"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}envelope\0\u{3}expires_at_unix_seconds\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.envelope) }()
+      case 2: try { try decoder.decodeSingularInt64Field(value: &self.expiresAtUnixSeconds) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.envelope.isEmpty {
+      try visitor.visitSingularBytesField(value: self.envelope, fieldNumber: 1)
+    }
+    if self.expiresAtUnixSeconds != 0 {
+      try visitor.visitSingularInt64Field(value: self.expiresAtUnixSeconds, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sinch_Push_Sdk_V1beta1_GetSealedMessageResponse, rhs: Sinch_Push_Sdk_V1beta1_GetSealedMessageResponse) -> Bool {
+    if lhs.envelope != rhs.envelope {return false}
+    if lhs.expiresAtUnixSeconds != rhs.expiresAtUnixSeconds {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

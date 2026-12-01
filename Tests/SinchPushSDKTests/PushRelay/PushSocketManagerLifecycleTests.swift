@@ -121,8 +121,25 @@ final class PushSocketManagerLifecycleTests: XCTestCase {
         await rig.flush()
 
         XCTAssertTrue(messages.values.isEmpty)
+        XCTAssertTrue(rig.inAppOffers.isEmpty)
+        XCTAssertTrue(rig.presenter.posted.isEmpty)
         XCTAssertEqual(states.values.last?.status, .stopped)
         XCTAssertEqual(rig.manager.state.status, .stopped)
+    }
+
+    func testAQueuedPresentationCannotCrossAReplacementSession() async {
+        rig.start()
+        await rig.handshake()
+        rig.deliverMessage(id: "old-owner")
+
+        rig.manager.identityWillChange(config: makeAppConfig(), identity: .selfSigned(userId: "user-2", secret: "s"))
+        rig.start(auth: makeAuthModel(claims: ["uuid": "user-2", "appId": "app-1"],
+                                     identity: .selfSigned(userId: "user-2", secret: "s")))
+        await rig.settle()
+
+        XCTAssertEqual(rig.manager.socketConfiguration?.userID, "user-2")
+        XCTAssertTrue(rig.inAppOffers.isEmpty)
+        XCTAssertTrue(rig.presenter.posted.isEmpty)
     }
 
     func testStartAfterStopWorksAgain() async {

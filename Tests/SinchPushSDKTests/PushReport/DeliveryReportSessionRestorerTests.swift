@@ -205,6 +205,52 @@ final class RestoredDeliveryReportIdentityTests: XCTestCase {
         XCTAssertEqual(rig.outbox.count, 0)
     }
 
+    func testColdIdentitySwitchDoesNotClaimThePreviousUsersUnownedQueue() async throws {
+        storeSignedIn()
+        rig.queue(1)
+        XCTAssertNil(rig.store.loadSnapshot()?.owner)
+        let replacement = AuthModel(accessToken: "replacement", sinchIdentity: .selfSigned(userId: "b", secret: "h"),
+                                    clientID: "client", projectID: "project", configID: "config", region: .EU1)
+        let repository = StubAuthRepository(config: config, result: .success(replacement))
+        let relay = RelayTestHarness()
+        let storage = try XCTUnwrap(storage)
+        sdk.identityAuthStorage = { _ in storage }
+        sdk.authRepositoryFactory = { _, _ in repository }
+        sdk.pushSocketManagerFactory = { relay.manager }
+        sdk.otpCoordinator.isEnabled = false
+
+        try await sdk.setIdentity(config: config, identity: replacement.sinchIdentity)
+        await rig.reporter.flush().value
+
+        XCTAssertEqual(storage.read()?.sinchIdentity, replacement.sinchIdentity)
+        XCTAssertEqual(rig.store.loadSnapshot()?.owner, SinchPushSDK.e2eeOwner(config: config, identity: replacement.sinchIdentity))
+        XCTAssertTrue(rig.sender.batches.isEmpty, "The old user's queue must never be sent as the replacement user")
+        XCTAssertTrue(rig.outbox.isEmpty)
+    }
+
+    func testColdIdentitySwitchKeepsDurablePriorAuthorizationWhenOutboxBindingFails() async throws {
+        storeSignedIn()
+        rig.queue(1)
+        rig.store.permitsSave = false
+        let replacement = AuthModel(accessToken: "replacement", sinchIdentity: .selfSigned(userId: "b", secret: "h"),
+                                    clientID: "client", projectID: "project", configID: "config", region: .EU1)
+        let repository = StubAuthRepository(config: config, result: .success(replacement))
+        let relay = RelayTestHarness()
+        let storage = try XCTUnwrap(storage)
+        sdk.identityAuthStorage = { _ in storage }
+        sdk.authRepositoryFactory = { _, _ in repository }
+        sdk.pushSocketManagerFactory = { relay.manager }
+        sdk.otpCoordinator.isEnabled = false
+
+        try await sdk.setIdentity(config: config, identity: replacement.sinchIdentity)
+
+        XCTAssertEqual(sdk.authDataSource?.currentAuthorization?.sinchIdentity, replacement.sinchIdentity)
+        XCTAssertEqual(storage.read()?.sinchIdentity, .selfSigned(userId: "u", secret: "h"))
+        XCTAssertNil(rig.store.loadSnapshot()?.owner)
+        XCTAssertEqual(rig.store.stored.map(\.messageID), ["m-0"])
+        XCTAssertTrue(rig.sender.batches.isEmpty)
+    }
+
     private func initialize() {
         sdk.initialize(options: SinchPushInitializeOptions(environment: .off, appGroup: "group.test"))
     }

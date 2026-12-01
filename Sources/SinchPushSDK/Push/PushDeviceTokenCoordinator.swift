@@ -71,12 +71,14 @@ final class PushDeviceTokenCoordinator: @unchecked Sendable {
     
     /// The token to subscribe with, or `nil` when the last successful Subscribe for this identity matches.
     /// A record without a fingerprint never matches, so the first launch after an upgrade re-subscribes.
-    func getTokenToSend(deviceInfo: DeviceInfo?, for identityHash: String) -> String? {
+    func getTokenToSend(deviceInfo: DeviceInfo?, encryptionKey: E2eeSubscribeKey = .none,
+                        force: Bool = false, for identityHash: String) -> String? {
         Self.lock.withLock {
             guard let token = tokenToSend else {
                 return nil
             }
-            if sentFingerprintDictionary[identityHash] == Self.fingerprint(token: token, deviceInfo: deviceInfo) {
+            if !force, sentFingerprintDictionary[identityHash] == Self.fingerprint(
+                token: token, deviceInfo: deviceInfo, encryptionKey: encryptionKey) {
                 return nil
             }
             return token
@@ -84,12 +86,15 @@ final class PushDeviceTokenCoordinator: @unchecked Sendable {
     }
 
     /// Records a successful Subscribe. Pass the values that were sent, and the identity captured when the request was made.
-    func recordSubscription(token: String, deviceInfo: DeviceInfo?, for identityHash: String,
-                            subscriberId: String? = nil) {
+    func recordSubscription(token: String, deviceInfo: DeviceInfo?, encryptionKey: E2eeSubscribeKey = .none,
+                            for identityHash: String,
+                            subscriberId: String? = nil, recordFingerprint: Bool = true) {
         Self.lock.withLock {
-            sentTokenDictionary[identityHash] = token
-            sentFingerprintDictionary[identityHash] = Self.fingerprint(token: token, deviceInfo: deviceInfo)
             subscriberIds[identityHash] = subscriberId.map { (token, $0) }
+            guard recordFingerprint else { return }
+            sentTokenDictionary[identityHash] = token
+            sentFingerprintDictionary[identityHash] = Self.fingerprint(
+                token: token, deviceInfo: deviceInfo, encryptionKey: encryptionKey)
         }
     }
 
@@ -111,7 +116,7 @@ final class PushDeviceTokenCoordinator: @unchecked Sendable {
 
     /// Digest of everything a `Subscribe` carries. Hashed, so the installation id is not stored as text.
     /// A token-only Subscribe has fewer components and never matches a full one.
-    static func fingerprint(token: String, deviceInfo: DeviceInfo?) -> String {
+    static func fingerprint(token: String, deviceInfo: DeviceInfo?, encryptionKey: E2eeSubscribeKey = .none) -> String {
         var components = ["v1", token]
         if let info = deviceInfo {
             components += [
@@ -122,6 +127,7 @@ final class PushDeviceTokenCoordinator: @unchecked Sendable {
                 String(info.backgroundService.rawValue)
             ]
         }
+        if let component = encryptionKey.fingerprintComponent { components.append(component) }
         let digest = SHA256.hash(data: Data(components.joined(separator: "\u{1F}").utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

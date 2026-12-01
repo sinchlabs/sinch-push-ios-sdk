@@ -31,6 +31,9 @@ package struct PendingDeliveryStore: Sendable {
 
     private static let fileName = "pending-deliveries.json"
     private static let lockName = "pending-deliveries.lock"
+    // Serialize local writers so they do not exhaust the App Group lock's
+    // cross-process retry budget while competing with each other.
+    private static let localLock = NSLock()
     private let container: ReportContainer
     private let now: @Sendable () -> Date
 
@@ -41,32 +44,34 @@ package struct PendingDeliveryStore: Sendable {
 
     /// Adds `deliveries` that failed now. One already stored is kept as it is.
     package func append(_ deliveries: [ReportedDelivery]) {
-        guard !deliveries.isEmpty, let url = fileURL else { return }
-        container.withFileLock(named: Self.lockName) {
-            var pending = load()
-            let stamp = now()
-            for delivery in deliveries
-            where !pending.contains(where: { $0.messageId == delivery.messageID && $0.subscriberId == delivery.subscriberID }) {
-                pending.append(PendingDelivery(messageId: delivery.messageID, subscriberId: delivery.subscriberID,
-                                               failedAt: stamp))
+        let container = container.frozen()
+        guard !deliveries.isEmpty, let url = container.directory?.appendingPathComponent(Self.fileName) else { return }
+        Self.localLock.withLock {
+            container.withFileLock(named: Self.lockName) {
+                var pending = load(from: url)
+                let stamp = now()
+                for delivery in deliveries
+                where !pending.contains(where: { $0.messageId == delivery.messageID && $0.subscriberId == delivery.subscriberID }) {
+                    pending.append(PendingDelivery(messageId: delivery.messageID, subscriberId: delivery.subscriberID,
+                                                   failedAt: stamp))
+                }
+                if pending.count > Self.capacity { pending.removeFirst(pending.count - Self.capacity) }
+                save(pending, to: url)
             }
-            if pending.count > Self.capacity { pending.removeFirst(pending.count - Self.capacity) }
-            save(pending, to: url)
         }
     }
 
     /// Returns the stored deliveries, oldest first, and empties the store.
     package func take() -> [PendingDelivery] {
-        guard let url = fileURL else { return [] }
-        return container.withFileLock(named: Self.lockName) {
-            let pending = load()
-            if FileManager.default.fileExists(atPath: url.path) { save([], to: url) }
-            return pending
+        let container = container.frozen()
+        guard let url = container.directory?.appendingPathComponent(Self.fileName) else { return [] }
+        return Self.localLock.withLock {
+            container.withFileLock(named: Self.lockName) {
+                let pending = load(from: url)
+                if FileManager.default.fileExists(atPath: url.path) { save([], to: url) }
+                return pending
+            }
         }
-    }
-
-    private var fileURL: URL? {
-        container.directory?.appendingPathComponent(Self.fileName)
     }
 
     private func save(_ pending: [PendingDelivery], to url: URL) {
@@ -75,9 +80,8 @@ package struct PendingDeliveryStore: Sendable {
     }
 
     /// The stored deliveries within `maxAge`, oldest first.
-    private func load() -> [PendingDelivery] {
-        guard let url = fileURL,
-              let data = try? Data(contentsOf: url),
+    private func load(from url: URL) -> [PendingDelivery] {
+        guard let data = try? Data(contentsOf: url),
               let pending = try? JSONDecoder().decode([PendingDelivery].self, from: data) else { return [] }
         let oldest = now().addingTimeInterval(-Self.maxAge)
         return pending.filter { $0.failedAt >= oldest }

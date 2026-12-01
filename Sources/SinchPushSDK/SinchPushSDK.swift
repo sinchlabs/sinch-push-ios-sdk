@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 import UIKit
 import SinchPushSDKNotificationExtension
 import os
@@ -36,11 +37,29 @@ public final class SinchPushSDK: @unchecked Sendable {
                              reportUploaders: reportUploaders,
                              otp: otp,
                              otpCoordinator: otpCoordinator,
-                             restoreOtpSession: { [weak self] in self?.restoreDeliveryReportSessionOnMain() })
+                             restoreOtpSession: { [weak self] in self?.restoreDeliveryReportSessionOnMain() },
+                             e2ee: e2eeRuntime)
         }
         _push = new
+        e2eeRuntime.drainRetries()
+        e2eeRuntime.sweepDeliveredNotifications()
         return new
     }
+
+    /// Device key status and open events for end-to-end encrypted pushes.
+    public var e2ee: SinchE2ee {
+        SinchE2ee(runtime: e2eeRuntime, resubscribe: { [weak self] in self?.resubscribeOnMain() })
+    }
+
+    private let e2eeMode = OSAllocatedUnfairLock(initialState: SinchE2eeMode.off)
+    private struct E2eeReportContext: Sendable {
+        let owner: String
+        let baseURL: URL?
+    }
+
+    private let e2eeReportContext = OSAllocatedUnfairLock<E2eeReportContext?>(initialState: nil)
+    private(set) lazy var e2eeRuntime = makeE2eeRuntime()
+    private var e2eeForegroundObserver: NSObjectProtocol?
 
     /// The in-app message presenter. The in-app UI (`InApp/`) sets itself here; the default shows nothing.
     ///
@@ -58,7 +77,7 @@ public final class SinchPushSDK: @unchecked Sendable {
     /// gets it so both SDKs report the same family of version strings.
     public nonisolated(unsafe) private(set) static var version = baseVersion + "-dev"
 
-    private static let baseVersion = "1.2.0"
+    private static let baseVersion = "1.3.0"
 
     /// The dedupe set shared by the socket and the APNs handlers.
     let seenMessageRegistry: SeenMessageRegistry
@@ -106,12 +125,13 @@ public final class SinchPushSDK: @unchecked Sendable {
     @MainActor private var drainingIdentityTransitions = false
     @MainActor private var unsubscribing = false
     @MainActor private var identityRegion: Region?
+    @MainActor private var subscriptionIdentityGeneration: Int?
     @MainActor private var restoredReportAuth: (source: AuthDataSource, region: Region)?
 
     /// The identity `setIdentity` last ran for, by the Keychain account of its config and its normalised identity.
     /// The delivery reports of another identity are dropped. Config fields that are not part of the account (locale,
     /// relay) are not part of the identity.
-    @MainActor private var deliveryReportIdentity: (account: String, identity: SinchSDKIdentity)?
+    @MainActor private var deliveryReportIdentity: (account: String, identity: SinchSDKIdentity, reportBaseURL: URL?)?
 
     let otpEvents = OtpEventBroadcaster()
     @MainActor var otpSession: OtpPushSession?
@@ -128,7 +148,8 @@ public final class SinchPushSDK: @unchecked Sendable {
         installInAppPresenterIfNeeded()
         let new = pushSocketManagerFactory?() ?? PushSocketManager(
             dependencies: .live(registry: seenMessageRegistry, store: socketStateStore,
-                                relaySwitch: relaySettings.effectiveSwitch, scheduler: socketScheduler),
+                                relaySwitch: relaySettings.effectiveSwitch, scheduler: socketScheduler,
+                                e2ee: e2eeRuntime),
             settings: relaySettings,
             showInApp: { [box = inAppPresenterBox] metadata in
                 box.present(metadata: metadata)
@@ -179,15 +200,15 @@ public final class SinchPushSDK: @unchecked Sendable {
     ///   - reportUploaders: The background uploads of the delivery reports. Tests inject theirs.
     init(makeDeliveryReporter: ((Scheduler) -> DeliveryReporter)? = nil, reportUploaders: ReportUploaders? = nil) {
         let store = UserDefaultsSocketStateStore()
-        let registry = SeenMessageRegistry(store: store)
+        let uploaders = reportUploaders ?? ReportUploaders(container: ReportContainer())
+        let registry = SeenMessageRegistry(store: store, shared: SharedSeenStore(container: uploaders.container))
         socketStateStore = store
         seenMessageRegistry = registry
         let scheduler = DispatchScheduler()
         socketScheduler = scheduler
-        let uploaders = reportUploaders ?? ReportUploaders(container: ReportContainer())
         self.reportUploaders = uploaders
         let reporter = makeDeliveryReporter?(scheduler) ?? DeliveryReporter(
-            outbox: DeliveryReportOutbox(store: UserDefaultsDeliveryReportStore()),
+            outbox: DeliveryReportOutbox(store: FileDeliveryReportStore()),
             dependencies: .live(scheduler: scheduler, uploaders: uploaders, metadata: .init()))
         deliveryReporter = reporter
         uploaders.reporter = reporter
@@ -195,6 +216,49 @@ public final class SinchPushSDK: @unchecked Sendable {
         relaySettings = settings
         pushNotificationHandler = DefaultPushNotificationHandler(
             deviceInfoProvider: SystemDeviceInfoProvider.live(relaySwitch: settings.effectiveSwitch))
+        let runtime = e2eeRuntime
+        pushNotificationHandler.e2eeKeys = runtime.keyManager
+        pushNotificationHandler.canUseE2eeKeys = {
+            if runtime.mode == .off { return runtime.hasBoundOwner && runtime.hasStoredOwner }
+            return runtime.canOpen
+        }
+        pushNotificationHandler.onSubscribed = { runtime.setSubscriberID($0) }
+        runtime.onResendRequested = { [weak self] in self?.resubscribeOnMain() }
+        uploaders.onExtensionSessionFinished = { [weak runtime] in runtime?.drainExtensionFailures() }
+        reporter.acceptsPendingDelivery = { [weak runtime] in runtime?.acceptsPendingDelivery($0) ?? false }
+        reporter.onSessionReady = { [weak runtime] in
+            DispatchQueue.main.async { runtime?.drainExtensionFailures() }
+        }
+    }
+
+    deinit {
+        if let e2eeForegroundObserver { NotificationCenter.default.removeObserver(e2eeForegroundObserver) }
+    }
+
+    private func makeE2eeRuntime() -> E2eeRuntime {
+        let generation = identityChangeCounter
+        let store = socketStateStore
+        let reporter = deliveryReporter
+        let mode = e2eeMode
+        let reportContext = e2eeReportContext
+        return E2eeRuntime(
+            container: reportUploaders.container,
+            canDecryptInBackground: { mode.withLock { $0 } != .off },
+            mode: { mode.withLock { $0 } },
+            pendingEvents: { store.loadPendingMessages() },
+            identityEpoch: { generation.withLock { $0 } },
+            reportBaseURL: { reportContext.withLock { $0?.baseURL } },
+            failureSink: { messageID, subscriberID in
+                guard let owner = reportContext.withLock({ $0?.owner }) else { return false }
+                return reporter.reportE2eeFailure(messageID: messageID, subscriberID: subscriberID, owner: owner)
+            },
+            deliveredAccounted: { reporter.isDeliveryAccounted(messageID: $0, subscriberID: $1) },
+            requiresBoundOwner: true,
+            retireNotifications: { $0.removeNotifications() })
+    }
+
+    private func resubscribeOnMain() {
+        DispatchQueue.main.async { [weak self] in self?.pushNotificationHandler.resubscribeIfNeeded() }
     }
 
     // MARK: - Initialization
@@ -208,26 +272,95 @@ public final class SinchPushSDK: @unchecked Sendable {
     ///     ``SinchPushEnvironment/off`` registers for no remote notifications and subscribes no device.
     public func initialize(config: SinchSDKConfig.AppConfig? = nil,
                            options: SinchPushInitializeOptions = .standard) {
-        Self.version = Self.baseVersion + (options.environment == .prod ? "-prod" : "-dev")
-        if let config {
-            self.config = config
-        }
-        if options.environment != .off {
-            registerForRemoteNotificationIfNeeded()
-            setPushRepositoryIfPossible()
-        }
-        self.options = options
-        reportUploaders.container.appGroup = options.appGroup
-        // Delivers the completions of the uploads that finished while the app was not running.
-        reportUploaders.activateSessions()
-        // A launch in the foreground reaches `setIdentity`; one in the background may not, so it restores the session.
-        // A background wake restores a missing session itself, in `handleBackgroundNotification`.
         runOnMain { [self] in
+            Self.version = Self.baseVersion + (options.environment == .prod ? "-prod" : "-dev")
+            if let config {
+                if let identity = deliveryReportIdentity,
+                   identity.account != KeychainAuthStorage.accountKey(for: config)
+                    || identity.reportBaseURL != config.region.pushReportBaseURL
+                    || (identityRegion ?? restoredReportAuth?.region)?.withoutRelayURL != config.region.withoutRelayURL {
+                    _ = nextIdentityChange()
+                    pushNotificationHandler.retireSubscription()
+                    stopPushRelay()
+                }
+                self.config = config
+            }
+            self.options = options
+            configureE2ee(options)
+            if options.environment != .off {
+                registerForRemoteNotificationIfNeeded()
+                setPushRepositoryIfPossible()
+            } else {
+                pushNotificationHandler.retireSubscription()
+            }
             _ = otpCoordinator
             if isApplicationInBackground() { restoreDeliveryReportSessionOnMain() }
+            drainE2eeWork()
+            // Delivers the completions of uploads that finished while the app was unavailable.
+            reportUploaders.activateSessions()
         }
-        // What the Notification Service Extension could not upload is reported by the app.
+    }
+
+    static func e2eeMode(for options: SinchPushInitializeOptions, sharedContainer: Bool) -> SinchE2eeMode {
+        guard #available(iOS 17.0, *), options.environment != .off else { return .off }
+        if options.notificationExtensionConfigured, sharedContainer { return .notificationExtension }
+        return options.e2eeWithoutNotificationExtension ? .appOnly : .off
+    }
+
+    @MainActor
+    private func configureE2ee(_ options: SinchPushInitializeOptions) {
+        let target = reportUploaders.container.resolved(appGroup: options.appGroup)
+        let mode = Self.e2eeMode(for: options, sharedContainer: target.isShared)
+        e2eeRuntime.configureNotificationContainer(appGroup: options.appGroup) {
+            e2eeMode.withLock { $0 = mode }
+        }
+        if e2eeForegroundObserver == nil {
+            e2eeForegroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.runOnMain {
+                    self.drainE2eeWork()
+                    self.pushNotificationHandler.resubscribeIfNeeded()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func drainE2eeWork() {
+        e2eeRuntime.retryOwnerRetirement()
+        if !e2eeRuntime.hasBoundOwner, let owner = e2eeReportContext.withLock({ $0?.owner }) {
+            _ = e2eeRuntime.bindOwner(owner, activate: true)
+        }
+        e2eeRuntime.moveKeysToPreferredStorage()
         deliveryReporter.drainPendingDeliveries()
+        e2eeRuntime.drainExtensionFailures()
+        e2eeRuntime.drainRetries()
+        if !isApplicationInBackground() { e2eeRuntime.sweepDeliveredNotifications() }
+    }
+
+    /// The local owner includes the push and auth endpoints, including custom regions sharing one Keychain account.
+    static func e2eeOwner(config: SinchSDKConfig.AppConfig, identity: SinchSDKIdentity) -> String {
+        let user: [String]
+        switch identity {
+        case .anonymous: user = ["anonymous"]
+        case .selfSigned(let id, _), .selfSignedWithAppSecret(let id, _): user = ["signed", id]
+        }
+        let fields = [config.projectID, config.clientID, config.configID, config.region.chatHost,
+                      config.region.pushAPIHost, config.region.port.map(String.init) ?? "",
+                      String(config.region.isSecure)] + user
+        let data = (try? JSONEncoder().encode(fields)) ?? Data()
+        return E2eeBase64URL.encode(Data(SHA256.hash(data: data)))
+    }
+
+    @MainActor
+    private func activateE2ee(config: SinchSDKConfig.AppConfig, identity: SinchSDKIdentity) {
+        let owner = Self.e2eeOwner(config: config, identity: identity)
+        e2eeReportContext.withLock { $0 = E2eeReportContext(owner: owner, baseURL: config.region.pushReportBaseURL) }
+        if e2eeRuntime.bindOwner(owner, activate: true) {
+            e2eeRuntime.moveKeysToPreferredStorage()
+        }
     }
 
     // MARK: - Identity
@@ -263,12 +396,13 @@ public final class SinchPushSDK: @unchecked Sendable {
     private func setIdentityOnMain(config: SinchSDKConfig.AppConfig, identity: SinchSDKIdentity,
                                    completion: (@Sendable (Result<Void, SinchSDKIdentityError>) -> Void)?) {
         let identityChange = nextIdentityChange()
-        stopPushRelayIfIdentityChanges(config: config, identity: identity)
+        let previousOwner = storedDeliveryReportOwner()
+        pushNotificationHandler.retireSubscription()
+        stopPushRelayIfIdentityChanges(config: config, identity: identity, previousOwner: previousOwner)
         self.config = config
-        let storage = identityAuthStorage(config)
+        let storage = PendingIdentityAuthStorage(base: authStorage(identityAuthStorage(config), generation: identityChange))
         let mirror = credentialsMirror
-        let source = DefaultAuthDataSource(authRepository: authRepositoryFactory(config, metadata),
-                                          authStorage: authStorage(storage, generation: identityChange))
+        let source = DefaultAuthDataSource(authRepository: authRepositoryFactory(config, metadata), authStorage: storage)
         authDataSource = source
         identityRegion = config.region
 
@@ -284,11 +418,35 @@ public final class SinchPushSDK: @unchecked Sendable {
                 case .failure:
                     completion?(.failure(.internalError(tracingID: "unknown")))
                 case .success(let token):
-                    setPushRepositoryIfPossible()
-                    persistIdentity(config: config, token: token, mirror: mirror, identityChange: identityChange)
-                    startDeliveryReports(config: config, identityChange: identityChange)
-                    startPushRelay(config: config, auth: token, identityChange: identityChange)
-                    completion?(.success(()))
+                    activateE2ee(config: config, identity: token.sinchIdentity)
+                    startDeliveryReports(config: config, auth: source, identity: token.sinchIdentity,
+                                         previousOwner: previousOwner) { queueBound in
+                        self.runOnMain { [self] in
+                            guard identityChangeCounter.withLock({ $0 }) == identityChange else {
+                                completion?(.failure(.internalError(tracingID: "identity changed")))
+                                return
+                            }
+                            if queueBound {
+                                // A cold launch can read the new authorization only after the queue belongs to its owner.
+                                storage.allowPersistence()
+                                persistIdentity(config: config, token: token, mirror: mirror, identityChange: identityChange)
+                            } else {
+                                Logger.warning("push delivery reports: outbox owner could not be saved")
+                                mirror.resume()
+                                mirror.update(from: token)
+                            }
+                            restoredReportAuth = nil
+                            deliveryReporter.flush()
+                            setOtpSession(config: config, auth: source) { [counter = identityChangeCounter] in
+                                counter.withLock { $0 } == identityChange
+                            }
+                            subscriptionIdentityGeneration = identityChange
+                            setPushRepositoryIfPossible()
+                            drainE2eeWork()
+                            startPushRelay(config: config, auth: token, identityChange: identityChange)
+                            completion?(.success(()))
+                        }
+                    }
                 }
             }
         }
@@ -309,7 +467,7 @@ public final class SinchPushSDK: @unchecked Sendable {
         authDataSource = nil
         identityRegion = nil
         restoredReportAuth = nil
-        pushNotificationHandler.pushRepository = nil
+        pushNotificationHandler.retireSubscription()
         stopPushRelay()
 
         guard let currentAuth else {
@@ -321,12 +479,14 @@ public final class SinchPushSDK: @unchecked Sendable {
         let handler = DefaultPushNotificationHandler(subscribesOnRepositoryChange: false)
         handler.authDataSource = currentAuth.source
         handler.pushRepository = pushRepositoryFactory(currentAuth.region, currentAuth.source, metadata)
-        handler.unsubscribe { result in
-            self.runOnMain { [self] in
-                currentAuth.source.deleteToken()
-                completion?(result)
-                unsubscribing = false
-                drainIdentityTransitions()
+        pushNotificationHandler.whenSubscriptionSettles { [self] in
+            handler.unsubscribe { result in
+                self.runOnMain { [self] in
+                    currentAuth.source.deleteToken()
+                    completion?(result)
+                    unsubscribing = false
+                    drainIdentityTransitions()
+                }
             }
         }
     }
@@ -432,11 +592,17 @@ public final class SinchPushSDK: @unchecked Sendable {
             configStore: storedAppConfigStore,
             authStorage: { [self] in authStorage(deliveryReportAuthStorage($0), generation: generation) },
             pushClient: deliveryReportClientFactory)
-        guard let restored = restorer.restore(into: deliveryReporter, matching: config) else { return }
+        guard let restored = restorer.restore(into: deliveryReporter, matching: config, accepts: { [self] restored in
+            let owner = Self.e2eeOwner(config: restored.config, identity: restored.identity)
+            return e2eeRuntime.acceptsRestoredOwner(owner)
+        }) else { return }
         // An app that adds `appGroup` in an update has its token only in the Keychain so far.
+        credentialsMirror.resume()
         credentialsMirror.update(from: restored.token)
-        deliveryReportIdentity = (KeychainAuthStorage.accountKey(for: restored.config), restored.identity)
+        deliveryReportIdentity = (KeychainAuthStorage.accountKey(for: restored.config), restored.identity,
+                                  restored.config.region.pushReportBaseURL)
         restoredReportAuth = (restored.authDataSource, restored.config.region)
+        activateE2ee(config: restored.config, identity: restored.identity)
         setOtpSession(config: restored.config, auth: restored.authDataSource) { [counter = identityChangeCounter] in
             counter.withLock { $0 } == generation
         }
@@ -451,14 +617,20 @@ public final class SinchPushSDK: @unchecked Sendable {
         inAppPresenter = InAppMessageController.shared // IN-APP WIRING
     }
 
+    @MainActor
     private func registerForRemoteNotificationIfNeeded() {
         if !UIApplication.shared.isRegisteredForRemoteNotifications {
             UIApplication.shared.registerForRemoteNotifications()
         }
     }
 
+    @MainActor
     private func setPushRepositoryIfPossible() {
-        guard let authDataSource = authDataSource, authDataSource.isLoggedIn, let config = config else {
+        guard options?.environment != .off,
+              subscriptionIdentityGeneration == identityChangeCounter.withLock({ $0 }),
+              let authDataSource, authDataSource.isLoggedIn, let config,
+              deliveryReportIdentity?.account == KeychainAuthStorage.accountKey(for: config),
+              identityRegion?.withoutRelayURL == config.region.withoutRelayURL else {
             return
         }
         Logger.verbose("--------- SET PUSH REPOSITORY")
@@ -494,19 +666,24 @@ public final class SinchPushSDK: @unchecked Sendable {
         }
     }
 
-    private func startDeliveryReports(config: SinchSDKConfig.AppConfig, identityChange: Int) {
-        guard let authDataSource else { return }
-        runOnMain { [self] in
-            guard identityChangeCounter.withLock({ $0 }) == identityChange else { return }
-            restoredReportAuth = nil
-            deliveryReporter.setSession(authDataSource: authDataSource,
-                                        client: deliveryReportClientFactory(config.region),
-                                        reportBaseURL: config.region.pushReportBaseURL)
-            deliveryReporter.flush()
-            setOtpSession(config: config, auth: authDataSource) { [counter = identityChangeCounter] in
-                counter.withLock { $0 } == identityChange
-            }
-        }
+    @MainActor
+    private func storedDeliveryReportOwner() -> String? {
+        guard let config = storedAppConfigStore.load(),
+              let token = deliveryReportAuthStorage(config).read(),
+              token.clientID == config.clientID, token.projectID == config.projectID, token.configID == config.configID,
+              token.region.withoutRelayURL == config.region.withoutRelayURL else { return nil }
+        return Self.e2eeOwner(config: config, identity: token.sinchIdentity)
+    }
+
+    @MainActor
+    private func startDeliveryReports(config: SinchSDKConfig.AppConfig, auth: AuthDataSource, identity: SinchSDKIdentity,
+                                      previousOwner: String?, onQueueBound: @escaping @Sendable (Bool) -> Void) {
+        let owner = Self.e2eeOwner(config: config, identity: identity)
+        let acceptsLegacyQueue = previousOwner == owner
+        deliveryReporter.setSession(authDataSource: auth,
+                                    client: deliveryReportClientFactory(config.region),
+                                    reportBaseURL: config.region.pushReportBaseURL,
+                                    owner: owner, acceptsLegacyQueue: acceptsLegacyQueue, onQueueBound: onQueueBound)
     }
 
     @MainActor
@@ -516,16 +693,34 @@ public final class SinchPushSDK: @unchecked Sendable {
 
     @MainActor
     func stopPushRelayIfIdentityChanges(config: SinchSDKConfig.AppConfig, identity: SinchSDKIdentity) {
+        stopPushRelayIfIdentityChanges(config: config, identity: identity, previousOwner: storedDeliveryReportOwner())
+    }
+
+    @MainActor
+    private func stopPushRelayIfIdentityChanges(config: SinchSDKConfig.AppConfig, identity: SinchSDKIdentity,
+                                                previousOwner: String?) {
         restoringPreviousIdentity = false
         _pushSocketManager?.identityWillChange(config: config, identity: identity)
         let current = (account: KeychainAuthStorage.accountKey(for: config),
-                       identity: DefaultAuthDataSource.storageKey(for: identity))
+                       identity: DefaultAuthDataSource.storageKey(for: identity),
+                       reportBaseURL: config.region.pushReportBaseURL)
         let previous = deliveryReportIdentity
+        let owner = Self.e2eeOwner(config: config, identity: current.identity)
+        let e2eeOwnerChanged = e2eeRuntime.hasStoredOwner && !e2eeRuntime.ownsState(for: owner)
+        e2eeReportContext.withLock { $0 = nil }
+        _ = e2eeRuntime.bindOwner(owner, activate: false)
         deliveryReportIdentity = current
-        if let previous, previous != current {
+        let storedEndpointChanged = storedAppConfigStore.load().map {
+            $0.region.pushReportBaseURL != current.reportBaseURL
+        } ?? false
+        if previous.map({ $0 != current }) == true || e2eeOwnerChanged || storedEndpointChanged
+            || previousOwner.map({ $0 != owner }) == true {
             restoredReportAuth = nil
             deliveryReporter.endSession()
+            _ = reportUploaders.container.takePendingDeliveries()
+            credentialsMirror.clear()
             retireOtpSession()
+            InAppMessageController.shared.dismissAll()
         } else if let session = otpSession, session.client.baseURL != DefaultPushAPIClient.baseURL(region: config.region) {
             retireOtpSession()
         }
@@ -535,11 +730,15 @@ public final class SinchPushSDK: @unchecked Sendable {
     private func stopPushRelay() {
         restoringPreviousIdentity = false
         _pushSocketManager?.stop()
-        deliveryReporter.endSession()
-        deliveryReportIdentity = nil
+        e2eeReportContext.withLock { $0 = nil }
         storedAppConfigStore.clear()
+        e2eeRuntime.retireOwner()
+        deliveryReporter.endSession()
+        _ = reportUploaders.container.takePendingDeliveries()
+        deliveryReportIdentity = nil
         credentialsMirror.clear()
         retireOtpSession()
+        InAppMessageController.shared.dismissAll()
     }
 
     /// Runs `work` on the main actor, synchronously when already on the main thread.
@@ -604,11 +803,31 @@ public struct SinchPushInitializeOptions: Sendable {
     /// shares nothing.
     public var appGroup: String?
 
+    /// Opt in to sealed pushes opened by a Notification Service Extension sharing `appGroup` on iOS 17 or later.
+    public var notificationExtensionConfigured: Bool
+    /// Opt in to opening sealed pushes in the app on iOS 17 or later. A configured extension takes precedence.
+    public var e2eeWithoutNotificationExtension: Bool
+
     public static let standard = SinchPushInitializeOptions(environment: .prod)
 
     public init(environment: SinchPushEnvironment = .prod, appGroup: String? = nil) {
+        self.init(environment: environment, appGroup: appGroup,
+                  notificationExtensionConfigured: false, e2eeWithoutNotificationExtension: false)
+    }
+
+    public init(environment: SinchPushEnvironment = .prod, appGroup: String? = nil,
+                notificationExtensionConfigured: Bool,
+                e2eeWithoutNotificationExtension: Bool = false) {
         self.environment = environment
         self.appGroup = appGroup
+        self.notificationExtensionConfigured = notificationExtensionConfigured
+        self.e2eeWithoutNotificationExtension = e2eeWithoutNotificationExtension
+    }
+
+    public init(environment: SinchPushEnvironment = .prod, appGroup: String? = nil,
+                e2eeWithoutNotificationExtension: Bool) {
+        self.init(environment: environment, appGroup: appGroup, notificationExtensionConfigured: false,
+                  e2eeWithoutNotificationExtension: e2eeWithoutNotificationExtension)
     }
 }
 

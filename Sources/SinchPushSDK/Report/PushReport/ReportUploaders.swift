@@ -13,6 +13,7 @@ final class ReportUploaders: @unchecked Sendable {
     private struct State {
         var uploaders: [String: BackgroundReportUploader] = [:]
         weak var reporter: DeliveryReporter?
+        var onExtensionSessionFinished: (@Sendable () -> Void)?
     }
 
     /// An extension session is reopened once it has been registered this long. Each extension upload has an identifier
@@ -37,6 +38,11 @@ final class ReportUploaders: @unchecked Sendable {
     var reporter: DeliveryReporter? {
         get { state.withLock { $0.reporter } }
         set { state.withLock { $0.reporter = newValue } }
+    }
+
+    var onExtensionSessionFinished: (@Sendable () -> Void)? {
+        get { state.withLock { $0.onExtensionSessionFinished } }
+        set { state.withLock { $0.onExtensionSessionFinished = newValue } }
     }
 
     /// The uploader of `identifier`, when it is one of the SDK's. The session is created on first use.
@@ -64,7 +70,11 @@ final class ReportUploaders: @unchecked Sendable {
                 reporter.uploadFinished(deliveries, accepted: accepted)
                 // The extension's failed upload left its deliveries in the pending store: queue them now rather
                 // than at the next launch, as the app may stay alive for a long time.
-                if isExtensionSession, !accepted { reporter.drainPendingDeliveries() }
+                if isExtensionSession {
+                    if !accepted { reporter.drainPendingDeliveries() }
+                    self?.onExtensionSessionFinished?()
+                }
+                if accepted, reporter.hasPendingE2eeFailures { reporter.flush() }
             }
             if releasing {
                 new.releaseSessionWhenDone()
