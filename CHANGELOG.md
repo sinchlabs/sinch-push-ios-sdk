@@ -3,6 +3,11 @@
 Changes that affect host developers. Pushed to the public repository
 ([sinch-push-ios-sdk](https://github.com/sinchlabs/sinch-push-ios-sdk)) at release time.
 
+## 1.3.1
+
+- Includes Apple privacy manifests for the Push SDK and its Notification Service Extension
+  in both Swift Package Manager and CocoaPods distributions.
+
 ## 1.3.0
 
 - Adds opt-in encrypted push support on iOS 17 and later, with decryption in the

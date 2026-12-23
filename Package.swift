@@ -20,7 +20,10 @@ let package = Package(
     ],
     targets: [
         // Shared by the app and the Notification Service Extension. It uses system frameworks.
-        .target(name: "SinchPushSDKNotificationExtension"),
+        .target(
+            name: "SinchPushSDKNotificationExtension",
+            resources: [.copy("PrivacyInfo.xcprivacy")]
+        ),
         .target(
             name: "SinchPushSDK",
             dependencies: [
@@ -29,7 +32,8 @@ let package = Package(
             ],
             resources: [
                 // The in-app message assets and strings. The in-app sources live in `InApp/` too.
-                .process("InApp/Resources")
+                .process("InApp/Resources"),
+                .copy("PrivacyInfo.xcprivacy")
             ]
         ),
         .testTarget(

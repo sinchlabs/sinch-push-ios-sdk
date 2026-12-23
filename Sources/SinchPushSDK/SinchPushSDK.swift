@@ -77,7 +77,7 @@ public final class SinchPushSDK: @unchecked Sendable {
     /// gets it so both SDKs report the same family of version strings.
     public nonisolated(unsafe) private(set) static var version = baseVersion + "-dev"
 
-    private static let baseVersion = "1.3.0"
+    private static let baseVersion = "1.3.1"
 
     /// The dedupe set shared by the socket and the APNs handlers.
     let seenMessageRegistry: SeenMessageRegistry
