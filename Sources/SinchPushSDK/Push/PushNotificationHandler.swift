@@ -59,12 +59,27 @@ final class DefaultPushNotificationHandler: PushNotificationHandler, @unchecked 
     // Subscription triggers and completions run on the main queue.
     private var subscriptionEpoch = 0
     private var subscribing = false
+    private var inFlightSubscription: (authorization: AuthModel, token: String)?
     private var recheckSubscription = false
     private var afterSubscription: (@Sendable () -> Void)?
 
     func retireSubscription() {
         subscriptionEpoch += 1
         pushRepository = nil
+    }
+
+    func retirementTokens(for authorization: AuthModel) -> Set<String> {
+        var tokens = pushDeviceTokenCoordinator.sentTokens(for: authorization)
+        // On a cold launch the server may have received the last request before the app saved its reply.
+        if let token = pushDeviceTokenCoordinator.getLastToken() { tokens.insert(token) }
+        if let attempt = inFlightSubscription, attempt.authorization.hasSameSubscriptionOwner(as: authorization) {
+            tokens.insert(attempt.token)
+        }
+        return tokens
+    }
+
+    func clearSubscriptionRecords(for authorization: AuthModel) {
+        pushDeviceTokenCoordinator.clearSentRecords(for: authorization)
     }
 
     /// Keep a late Subscribe from recreating the subscriber after Unsubscribe.
@@ -237,10 +252,12 @@ final class DefaultPushNotificationHandler: PushNotificationHandler, @unchecked 
         Logger.verbose("sending device token")
         let epoch = subscriptionEpoch
         subscribing = true
+        inFlightSubscription = authDataSource?.currentAuthorization.map { ($0, token) }
         repository.subscribe(token: token, deviceInfo: deviceInfo, encryptionKey: encryptionKey) { [weak self] result in
             let finish: @Sendable () -> Void = { [weak self] in
                 guard let self else { return }
                 self.subscribing = false
+                self.inFlightSubscription = nil
                 var recheck = self.recheckSubscription
                 self.recheckSubscription = false
                 if epoch == self.subscriptionEpoch {

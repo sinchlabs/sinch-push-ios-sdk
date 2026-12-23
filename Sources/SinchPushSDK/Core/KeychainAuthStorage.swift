@@ -40,7 +40,7 @@ final class KeychainAuthStorage: AuthStorage, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let data = try? encoder.encode(token) else { return }
-        writeData(data)
+        _ = writeData(data)
     }
 
     func deleteToken() {
@@ -60,18 +60,24 @@ final class KeychainAuthStorage: AuthStorage, @unchecked Sendable {
         ]
     }
 
-    private func readData() -> Data? {
+    private struct KeychainError: Error { let status: OSStatus }
+
+    private func readData() -> Data? { try? loadData() }
+
+    /// Reads a standalone Keychain item without treating a temporarily unavailable item as absent.
+    func loadData() throws -> Data? {
         var query = baseQuery()
         query[kSecReturnData as String] = kCFBooleanTrue
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess else { return nil }
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw KeychainError(status: status) }
         return item as? Data
     }
 
-    private func writeData(_ data: Data) {
+    func writeData(_ data: Data) -> Bool {
         let writeAttributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -81,8 +87,9 @@ final class KeychainAuthStorage: AuthStorage, @unchecked Sendable {
         if status == errSecItemNotFound {
             var addQuery = baseQuery()
             addQuery.merge(writeAttributes) { _, new in new }
-            SecItemAdd(addQuery as CFDictionary, nil)
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
         }
+        return status == errSecSuccess
     }
 
     // MARK: - Helpers

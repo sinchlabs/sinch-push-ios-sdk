@@ -61,6 +61,14 @@ final class RecordingSubscribeRepository: PushRepository, @unchecked Sendable {
         lock.withLock { unsubscribedTokens.append(currentDeviceToken) }
     }
 
+    func confirmUnsubscribe(_ token: String) async throws {
+        let result = lock.withLock {
+            unsubscribedTokens.append(token)
+            return storedUnsubscribeResult
+        }
+        try result.get()
+    }
+
     func unsubscribe(_ currentDeviceToken: String,
                      _ completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
         lock.lock()

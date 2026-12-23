@@ -114,6 +114,33 @@ final class PushDeviceTokenCoordinator: @unchecked Sendable {
         }
     }
 
+    func sentTokens(for authorization: AuthModel) -> Set<String> {
+        Self.lock.withLock {
+            Set(sentTokenDictionary.compactMap { key, token in
+                Self.record(key, belongsTo: authorization) ? token : nil
+            })
+        }
+    }
+
+    func clearSentRecords(for authorization: AuthModel) {
+        Self.lock.withLock {
+            let keys = sentTokenDictionary.keys.filter { Self.record($0, belongsTo: authorization) }
+            for key in keys {
+                subscriberIds[key] = nil
+                sentTokenDictionary[key] = nil
+                sentFingerprintDictionary[key] = nil
+            }
+        }
+    }
+
+    private static func record(_ key: String, belongsTo authorization: AuthModel) -> Bool {
+        if key == authorization.identityHash { return true }
+        guard let data = Data(base64Encoded: key), let stored = try? JSONDecoder().decode(AuthModel.self, from: data) else {
+            return false
+        }
+        return stored.hasSameSubscriptionOwner(as: authorization)
+    }
+
     /// Digest of everything a `Subscribe` carries. Hashed, so the installation id is not stored as text.
     /// A token-only Subscribe has fewer components and never matches a full one.
     static func fingerprint(token: String, deviceInfo: DeviceInfo?, encryptionKey: E2eeSubscribeKey = .none) -> String {

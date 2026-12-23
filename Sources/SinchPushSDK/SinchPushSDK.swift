@@ -77,7 +77,7 @@ public final class SinchPushSDK: @unchecked Sendable {
     /// gets it so both SDKs report the same family of version strings.
     public nonisolated(unsafe) private(set) static var version = baseVersion + "-dev"
 
-    private static let baseVersion = "1.3.1"
+    private static let baseVersion = "1.3.2"
 
     /// The dedupe set shared by the socket and the APNs handlers.
     let seenMessageRegistry: SeenMessageRegistry
@@ -124,6 +124,10 @@ public final class SinchPushSDK: @unchecked Sendable {
     private let identityTransitions = OSAllocatedUnfairLock(initialState: [@MainActor @Sendable () -> Void]())
     @MainActor private var drainingIdentityTransitions = false
     @MainActor private var unsubscribing = false
+    @MainActor private var authenticatingIdentity = false
+    @MainActor private var identityRequest = 0
+    @MainActor var retiredSubscriptions: RetiredPushSubscriptions?
+    @MainActor private var retiringSubscriptions = false
     @MainActor private var identityRegion: Region?
     @MainActor private var subscriptionIdentityGeneration: Int?
     @MainActor private var restoredReportAuth: (source: AuthDataSource, region: Region)?
@@ -280,6 +284,7 @@ public final class SinchPushSDK: @unchecked Sendable {
                     || identity.reportBaseURL != config.region.pushReportBaseURL
                     || (identityRegion ?? restoredReportAuth?.region)?.withoutRelayURL != config.region.withoutRelayURL {
                     _ = nextIdentityChange()
+                    authenticatingIdentity = false
                     pushNotificationHandler.retireSubscription()
                     stopPushRelay()
                 }
@@ -296,6 +301,7 @@ public final class SinchPushSDK: @unchecked Sendable {
             _ = otpCoordinator
             if isApplicationInBackground() { restoreDeliveryReportSessionOnMain() }
             drainE2eeWork()
+            retryRetiredSubscriptions()
             // Delivers the completions of uploads that finished while the app was unavailable.
             reportUploaders.activateSessions()
         }
@@ -321,6 +327,7 @@ public final class SinchPushSDK: @unchecked Sendable {
                 guard let self else { return }
                 self.runOnMain {
                     self.drainE2eeWork()
+                    self.retryRetiredSubscriptions()
                     self.pushNotificationHandler.resubscribeIfNeeded()
                 }
             }
@@ -395,29 +402,43 @@ public final class SinchPushSDK: @unchecked Sendable {
     @MainActor
     private func setIdentityOnMain(config: SinchSDKConfig.AppConfig, identity: SinchSDKIdentity,
                                    completion: (@Sendable (Result<Void, SinchSDKIdentityError>) -> Void)?) {
-        let identityChange = nextIdentityChange()
+        identityRequest += 1
+        let request = identityRequest
+        let identityChange = identityChangeCounter.withLock { $0 + 1 }
+        authenticatingIdentity = true
         let previousOwner = storedDeliveryReportOwner()
-        pushNotificationHandler.retireSubscription()
-        stopPushRelayIfIdentityChanges(config: config, identity: identity, previousOwner: previousOwner)
-        self.config = config
         let storage = PendingIdentityAuthStorage(base: authStorage(identityAuthStorage(config), generation: identityChange))
         let mirror = credentialsMirror
         let source = DefaultAuthDataSource(authRepository: authRepositoryFactory(config, metadata), authStorage: storage)
-        authDataSource = source
-        identityRegion = config.region
 
         source.generateToken(config: config, identity: identity) { result in
             self.runOnMain { [self] in
-                guard identityChangeCounter.withLock({ $0 }) == identityChange else {
+                guard identityRequest == request, identityChangeCounter.withLock({ $0 }) == identityChange - 1 else {
                     completion?(.failure(.internalError(tracingID: "identity changed")))
                     return
                 }
                 switch result {
                 case .failure(.internalError(let tracingID)):
+                    authenticatingIdentity = false
+                    retryRetiredSubscriptions()
                     completion?(.failure(.internalError(tracingID: tracingID)))
                 case .failure:
+                    authenticatingIdentity = false
+                    retryRetiredSubscriptions()
                     completion?(.failure(.internalError(tracingID: "unknown")))
                 case .success(let token):
+                    if let previous = activeSubscriptionAuthorization(), !previous.hasSameSubscriptionOwner(as: token),
+                       !retirementQueue.enqueue(previous, tokens: pushNotificationHandler.retirementTokens(for: previous)) {
+                        authenticatingIdentity = false
+                        completion?(.failure(.internalError(tracingID: "previous push subscription could not be saved")))
+                        return
+                    }
+                    _ = nextIdentityChange()
+                    pushNotificationHandler.retireSubscription()
+                    stopPushRelayIfIdentityChanges(config: config, identity: identity, previousOwner: previousOwner)
+                    self.config = config
+                    authDataSource = source
+                    identityRegion = config.region
                     activateE2ee(config: config, identity: token.sinchIdentity)
                     startDeliveryReports(config: config, auth: source, identity: token.sinchIdentity,
                                          previousOwner: previousOwner) { queueBound in
@@ -441,6 +462,10 @@ public final class SinchPushSDK: @unchecked Sendable {
                                 counter.withLock { $0 } == identityChange
                             }
                             subscriptionIdentityGeneration = identityChange
+                            if identityRequest == request {
+                                authenticatingIdentity = false
+                                retryRetiredSubscriptions()
+                            }
                             setPushRepositoryIfPossible()
                             drainE2eeWork()
                             startPushRelay(config: config, auth: token, identityChange: identityChange)
@@ -464,6 +489,7 @@ public final class SinchPushSDK: @unchecked Sendable {
             (source: source, region: identityRegion ?? source.currentAuthorization?.region ?? config?.region ?? .EU1)
         } ?? restoredReportAuth
         _ = nextIdentityChange()
+        authenticatingIdentity = false
         authDataSource = nil
         identityRegion = nil
         restoredReportAuth = nil
@@ -486,6 +512,73 @@ public final class SinchPushSDK: @unchecked Sendable {
                     completion?(result)
                     unsubscribing = false
                     drainIdentityTransitions()
+                    retryRetiredSubscriptions()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private var retirementQueue: RetiredPushSubscriptions {
+        if let retiredSubscriptions { return retiredSubscriptions }
+        let queue = RetiredPushSubscriptions.keychain()
+        retiredSubscriptions = queue
+        return queue
+    }
+
+    @MainActor
+    private func activeSubscriptionAuthorization() -> AuthModel? {
+        if let token = authDataSource?.currentAuthorization ?? restoredReportAuth?.source.currentAuthorization {
+            return token
+        }
+        guard let config = storedAppConfigStore.load(), let token = deliveryReportAuthStorage(config).read(),
+              token.clientID == config.clientID, token.projectID == config.projectID, token.configID == config.configID,
+              token.region.withoutRelayURL == config.region.withoutRelayURL else { return nil }
+        return token
+    }
+
+    @MainActor
+    func retryRetiredSubscriptions() {
+        guard !authenticatingIdentity, !unsubscribing, !retiringSubscriptions,
+              let entries = try? retirementQueue.entries() else { return }
+        let active = activeSubscriptionAuthorization()
+        let retired = entries.filter { active?.hasSameSubscriptionOwner(as: $0.authorization) != true }
+        guard !retired.isEmpty else { return }
+        retiringSubscriptions = true
+        pushNotificationHandler.retireSubscription()
+        pushNotificationHandler.whenSubscriptionSettles { [self] in
+            Task { @MainActor in
+                defer {
+                    retiringSubscriptions = false
+                    drainIdentityTransitions()
+                    setPushRepositoryIfPossible()
+                }
+                let deadline = ContinuousClock.now + .seconds(15)
+                for entry in retired {
+                    let old = entry.authorization
+                    let oldConfig = SinchSDKConfig.AppConfig(clientID: old.clientID, projectID: old.projectID,
+                                                            configID: old.configID, region: old.region)
+                    let source = DefaultAuthDataSource(authRepository: authRepositoryFactory(oldConfig, metadata),
+                                                       authStorage: RetirementAuthStorage(old))
+                    let repository = pushRepositoryFactory(old.region, source, metadata)
+                    for token in entry.tokens.sorted() {
+                        guard ContinuousClock.now < deadline else { return }
+                        do {
+                            do {
+                                try await repository.confirmUnsubscribe(token)
+                            } catch let error as GrpcWebError where error.grpcStatusCode == GrpcWebStatus.unauthenticated {
+                                _ = try await source.refreshToken()
+                                try await repository.confirmUnsubscribe(token)
+                            }
+                        } catch let error as GrpcWebError where error.grpcStatusCode == GrpcWebStatus.notFound {
+                            // The subscription is gone.
+                        } catch {
+                            Logger.warning("Could not remove a retired push subscription")
+                            break
+                        }
+                        guard retirementQueue.acknowledge(old, token: token) else { return }
+                        pushNotificationHandler.clearSubscriptionRecords(for: old)
+                    }
                 }
             }
         }
@@ -508,7 +601,7 @@ public final class SinchPushSDK: @unchecked Sendable {
         guard !drainingIdentityTransitions else { return }
         drainingIdentityTransitions = true
         defer { drainingIdentityTransitions = false }
-        while !unsubscribing {
+        while !unsubscribing && !retiringSubscriptions {
             let transition = identityTransitions.withLock { $0.isEmpty ? nil : $0.removeFirst() }
             guard let transition else { return }
             transition()
@@ -626,7 +719,7 @@ public final class SinchPushSDK: @unchecked Sendable {
 
     @MainActor
     private func setPushRepositoryIfPossible() {
-        guard options?.environment != .off,
+        guard options?.environment != .off, !retiringSubscriptions,
               subscriptionIdentityGeneration == identityChangeCounter.withLock({ $0 }),
               let authDataSource, authDataSource.isLoggedIn, let config,
               deliveryReportIdentity?.account == KeychainAuthStorage.accountKey(for: config),

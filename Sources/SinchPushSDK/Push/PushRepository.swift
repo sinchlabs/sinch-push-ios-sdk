@@ -11,6 +11,7 @@ protocol PushRepository: Sendable {
     @discardableResult
     func sendDeviceToken(token: String, deviceInfo: DeviceInfo?) async throws -> String?
     func unsubscribe(_ currentDeviceToken: String) async throws
+    func confirmUnsubscribe(_ token: String) async throws
 
     func sendDeviceToken(token: String,
                          deviceInfo: DeviceInfo?,
@@ -25,6 +26,8 @@ protocol PushRepository: Sendable {
 }
 
 extension PushRepository {
+    func confirmUnsubscribe(_ token: String) async throws { try await unsubscribe(token) }
+
     func subscribe(token: String, deviceInfo: DeviceInfo?,
                    completion: @escaping @Sendable (Result<String?, Error>) -> Void) {
         sendDeviceToken(token: token, deviceInfo: deviceInfo) { completion($0.map { nil }) }
@@ -127,35 +130,32 @@ final class DefaultPushRepository: PushRepository, @unchecked Sendable {
     }
 
     func unsubscribe(_ currentDeviceToken: String) async throws {
-        guard let client = self.client?.grpcWebClient else {
-            throw PushRepositoryError.internalError
-        }
-
-        let request = Sinch_Push_Sdk_V1beta1_UnsubscribeRequest.with {
-            // The fields are optional on the wire; an empty value stays absent.
-            let config = authDataSource.currentConfigID
-            if !config.isEmpty {
-                $0.config = config
-            }
-            if !currentDeviceToken.isEmpty {
-                $0.token = currentDeviceToken
-            }
-        }
-
-        let headers = metadata.headers(token: try? authDataSource.currentAccessToken())
-
         do {
-            let _: SwiftProtobuf.Google_Protobuf_Empty = try await client.unary(
-                path: Path.unsubscribe,
-                request: request,
-                metadata: headers,
-                timeout: Self.callTimeout)
-        } catch _ as AuthDataSourceError {
+            try await sendUnsubscribe(currentDeviceToken, accessToken: try? authDataSource.currentAccessToken())
+        } catch is AuthDataSourceError {
             throw PushRepositoryError.internalError
+        } catch let error as PushRepositoryError {
+            throw error
         } catch {
-            // Non-auth transport errors are logged and swallowed.
+            // Preserve explicit logout's existing best-effort result.
             Logger.verbose("Unsubscribe error: \(error.localizedDescription)")
         }
+    }
+
+    func confirmUnsubscribe(_ token: String) async throws {
+        try await sendUnsubscribe(token, accessToken: authDataSource.currentAccessToken())
+    }
+
+    private func sendUnsubscribe(_ token: String, accessToken: String?) async throws {
+        guard let client = self.client?.grpcWebClient else { throw PushRepositoryError.internalError }
+        let request = Sinch_Push_Sdk_V1beta1_UnsubscribeRequest.with {
+            let config = authDataSource.currentConfigID
+            if !config.isEmpty { $0.config = config }
+            if !token.isEmpty { $0.token = token }
+        }
+        let headers = metadata.headers(token: accessToken)
+        let _: SwiftProtobuf.Google_Protobuf_Empty = try await client.unary(
+            path: Path.unsubscribe, request: request, metadata: headers, timeout: Self.callTimeout)
     }
 
     // Each completion task captures `self`, which keeps the repository alive until it is delivered.

@@ -169,6 +169,123 @@ final class RestoredDeliveryReportIdentityTests: XCTestCase {
         sdk.deliveryReportAuthStorage = { _ in storage }
     }
 
+    private func installRetirementQueue() -> RetiredPushSubscriptions {
+        let bytes = SharedBox<Data?>(nil)
+        let queue = RetiredPushSubscriptions(load: { bytes.value }, save: { bytes.value = $0; return true })
+        sdk.retiredSubscriptions = queue
+        return queue
+    }
+
+    private func prepareSwitch(result: Result<AuthModel, AuthRepositoryError>) {
+        let storage = storage!
+        let repository = StubAuthRepository(config: config, result: result)
+        let relay = RelayTestHarness()
+        sdk.identityAuthStorage = { _ in storage }
+        sdk.authRepositoryFactory = { _, _ in repository }
+        sdk.pushSocketManagerFactory = { relay.manager }
+        sdk.otpCoordinator.isEnabled = false
+    }
+
+    func testColdSwitchUnsubscribesThePreviousOwnerAndBothDeviceTokens() async throws {
+        storeSignedIn(userId: "a")
+        let queue = installRetirementQueue()
+        let old = try XCTUnwrap(storage.read())
+        let next = AuthModel(accessToken: "b-token", sinchIdentity: .selfSigned(userId: "b", secret: "h"),
+                             clientID: "client", projectID: "project", configID: "config", region: .EU1)
+        prepareSwitch(result: .success(next))
+        let defaults = UserDefaults.standard
+        let keys = ["sinch_device_token", "sinch_sent_token_dictionary", "sinch_sent_subscription_fingerprint_dictionary"]
+        let originals = keys.map { defaults.object(forKey: $0) }
+        defer { for (key, value) in zip(keys, originals) { defaults.set(value, forKey: key) } }
+        defaults.set("new-device-token", forKey: keys[0])
+        PushDeviceTokenCoordinator().recordSubscription(token: "old-device-token", deviceInfo: nil,
+                                                        for: try XCTUnwrap(old.identityHash))
+        let repository = RecordingSubscribeRepository()
+        let authorizations = SharedBox<[String]>([])
+        sdk.pushRepositoryFactory = { _, source, _ in
+            if let access = source.currentAuthorization?.accessToken { authorizations.value += [access] }
+            return repository
+        }
+
+        try await sdk.setIdentity(config: config, identity: next.sinchIdentity)
+        await waitUntil { (try? queue.entries().isEmpty) == true && repository.unsubscribed.count == 2 }
+
+        XCTAssertEqual(Set(repository.unsubscribed), ["old-device-token", "new-device-token"])
+        XCTAssertEqual(authorizations.value.first, old.accessToken)
+        XCTAssertEqual(storage.read()?.accessToken, next.accessToken)
+    }
+
+    func testFailedSwitchKeepsThePreviousOwnerAndCreatesNoCleanup() async throws {
+        storeSignedIn(userId: "a")
+        let queue = installRetirementQueue()
+        prepareSwitch(result: .failure(.cannotEstablishConnection))
+        let repository = RecordingSubscribeRepository()
+        sdk.pushRepositoryFactory = { _, _, _ in repository }
+
+        do {
+            try await sdk.setIdentity(config: config, identity: .selfSigned(userId: "b", secret: "h"))
+            XCTFail("Expected authentication to fail")
+        } catch { }
+        XCTAssertTrue(try queue.entries().isEmpty)
+        XCTAssertTrue(repository.unsubscribed.isEmpty)
+        XCTAssertEqual(storage.read()?.accessToken, "stored-token")
+    }
+
+    func testFailedCleanupIsRetriedWithTheRetiredAuthorization() async throws {
+        storeSignedIn(userId: "a")
+        let bytes = SharedBox<Data?>(nil)
+        let queue = RetiredPushSubscriptions(load: { bytes.value }, save: { data in
+            bytes.value = data
+            return true
+        })
+        sdk.retiredSubscriptions = queue
+        let next = AuthModel(accessToken: "b-token", sinchIdentity: .selfSigned(userId: "b", secret: "h"),
+                             clientID: "client", projectID: "project", configID: "config", region: .EU1)
+        prepareSwitch(result: .success(next))
+        let defaults = UserDefaults.standard
+        let key = "sinch_device_token"
+        let original = defaults.object(forKey: key)
+        defaults.set("device-token", forKey: key)
+        defer { defaults.set(original, forKey: key) }
+        let repo = RecordingSubscribeRepository()
+        repo.unsubscribeResult = .failure(GrpcWebError.transport(description: "offline"))
+        let authorizations = SharedBox<[String]>([])
+        sdk.pushRepositoryFactory = { _, source, _ in
+            if let access = source.currentAuthorization?.accessToken { authorizations.value += [access] }
+            return repo
+        }
+        try await sdk.setIdentity(config: config, identity: next.sinchIdentity)
+        await waitUntil { repo.unsubscribed.count == 1 }
+        let reopened = RetiredPushSubscriptions(load: { bytes.value }, save: { data in
+            bytes.value = data
+            return true
+        })
+        XCTAssertEqual(try reopened.entries().first?.authorization.accessToken, "stored-token")
+        XCTAssertEqual(storage.read()?.accessToken, "b-token")
+        sdk.retiredSubscriptions = reopened
+        repo.unsubscribeResult = .success(())
+        sdk.retryRetiredSubscriptions()
+        await waitUntil { (try? reopened.entries().isEmpty) == true }
+        XCTAssertEqual(repo.unsubscribed, ["device-token", "device-token"])
+        XCTAssertEqual(authorizations.value.filter { $0 == "stored-token" }.count, 2)
+    }
+
+    func testRetrySkipsThePreviousOwnerAfterTheySignBackIn() async throws {
+        storeSignedIn(userId: "a")
+        let active = try XCTUnwrap(storage.read())
+        let queue = installRetirementQueue()
+        XCTAssertTrue(queue.enqueue(active, tokens: ["a-device"]))
+        let b = AuthModel(accessToken: "b-token", sinchIdentity: .selfSigned(userId: "b", secret: "h"),
+                          clientID: "client", projectID: "project", configID: "config", region: .EU1)
+        XCTAssertTrue(queue.enqueue(b, tokens: ["b-device"]))
+        let repo = RecordingSubscribeRepository()
+        sdk.pushRepositoryFactory = { _, _, _ in repo }
+        sdk.retryRetiredSubscriptions()
+        await waitUntil { (try? queue.entries().count) == 1 }
+        XCTAssertEqual(repo.unsubscribed, ["b-device"])
+        XCTAssertEqual(try queue.entries().first?.authorization.accessToken, active.accessToken)
+    }
+
     private func storeSignedIn(userId: String = "u") {
         configStore.save(config)
         storage.save(AuthModel(accessToken: "stored-token", sinchIdentity: .selfSigned(userId: userId, secret: "h"),

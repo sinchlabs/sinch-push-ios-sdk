@@ -3,6 +3,11 @@
 Changes that affect host developers. Pushed to the public repository
 ([sinch-push-ios-sdk](https://github.com/sinchlabs/sinch-push-ios-sdk)) at release time.
 
+## 1.3.2
+
+- Switching to a different user unsubscribes the previous user's device. If the network is unavailable,
+  the SDK retries after initialization, another sign-in, or when the app returns to the foreground.
+
 ## 1.3.1
 
 - Includes Apple privacy manifests for the Push SDK and its Notification Service Extension

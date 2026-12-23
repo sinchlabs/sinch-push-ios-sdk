@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'SinchPushSDKNotificationExtension'
-  s.version          = '1.3.1'
+  s.version          = '1.3.2'
   s.summary          = 'Sinch Push delivery reporting and optional notification decryption'
   s.description      = <<-DESC
     The Notification Service Extension part of SinchPushSDK. Add this pod to the
